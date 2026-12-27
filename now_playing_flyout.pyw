@@ -1,0 +1,2420 @@
+"""Music Flyout for Windows (Windows 10/11).
+
+A media card in the style of ModernFlyouts: it pops up when the song changes or
+you pause/play, and shows the cover, title, artist and album, previous /
+play-pause / next, a timeline you can drag to jump around in the song, the
+system volume, and shuffle / repeat. The card is tinted with the colours of the
+current cover. It works with anything that shows up in Windows' own media
+controls: Spotify, YouTube in Edge/Chrome/Firefox, the Media Player app, etc.
+
+The card behaves like a small window: drag any empty part of it to move it,
+drag its edges or corners to resize it (everything scales with it), drag the
+cover to make it bigger, and use the buttons in its corner to minimise,
+maximise or close it. Double-clicking an empty part also maximises. When
+maximised, the controls move beside the cover so it can use the full height.
+The headphones icon in the taskbar's notification area shows or hides it.
+
+Sound extras:
+  - Level: a meter showing how loud the audio is right now.
+  - Surround modes (Music / Movie / Game / Voice), Tone styles and the
+    Leveler: a headphone virtualizer and volume leveler (see surround_lines).
+  - Bass / Treble / Loudness / Surround: need the free Equalizer APO (Windows has no
+    built-in equaliser); the card writes its settings into Equalizer APO.
+  - Keep awake: plays a 15 Hz tone too low to hear, so a headset that switches
+    itself off after a while of silence stays on.
+  - Headset play/pause button: 1 press play/pause, 2 next, 3 previous,
+    4 volume up, 5 volume down (can be turned off from the tray icon's menu).
+
+  pythonw now_playing_flyout.pyw          start (or show the card if running)
+  pythonw now_playing_flyout.pyw --background   start hidden (used at sign-in)
+  python  now_playing_flyout.pyw --demo   preview with made-up song data
+"""
+import asyncio
+import colorsys
+import datetime
+import math
+import os
+import struct
+import sys
+import threading
+import time
+import traceback
+
+STARTED = time.monotonic()  # to log how long startup takes
+
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage,
+                           QLinearGradient, QPainter, QPainterPath, QPixmap)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (QApplication, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
+                               QPushButton, QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QSystemTrayIcon, QVBoxLayout,
+                               QWidget)
+
+APP_NAME = "Music Flyout for Windows"
+# Behind-the-scenes names (install folder, saved settings, single-copy check) keep the
+# app's original id, so updates replace the existing install and keep its settings.
+DEMO = "--demo" in sys.argv
+LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "NowPlayingFlyout")
+BASE_WIDTH = 400
+ART_SIZE = 132
+MAX_TEXT_SCALE = 2.2
+EDGE = 8
+MARGIN = 24
+DEFAULT_ACCENT = (0.55, 0.70, 1.0)
+ICON_FONT = "Segoe MDL2 Assets"  # built into Windows 10 and 11
+GLYPH = {"prev": "", "play": "", "pause": "", "next": "", "volume": "",
+         "mute": "", "min": "", "max": "", "restore": "", "close": "",
+         "headphones": ""}
+
+TONE_HZ = 15          # keep-awake tone: far below what people can hear
+TONE_LEVEL = 0.004    # about -48 dB: quiet, but not digital silence
+METER_RANGE_DB = 45   # the level meter shows the top 45 dB
+VOLUME_STEP = 10      # percent, for 4 / 5 presses of the headset button
+CLICK_GAP_MS = 2000   # presses closer together than this count as one group (the Stealth 600X
+                      # needs about a second between presses; 2 s leaves room to spare)
+LIMITER_DLL = "LoudMax64.dll"  # free limiter, in Equalizer APO's VSTPlugins folder
+LIMITER_CEILING_DB = -1.0      # default for the loudest the limiter lets the sound get
+CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level bar can go
+LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
+HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
+EQ_FILE = "nowplayingflyout.txt"
+EQ_URL = "https://sourceforge.net/projects/equalizerapo/"
+
+
+def flag(settings, key, default=False):
+    value = settings.value(key, default)
+    return value if isinstance(value, bool) else str(value).lower() == "true"
+
+
+def log(*parts):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "log.txt"), "a", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + " ".join(map(str, parts)) + "\n")
+    except OSError:
+        pass
+
+
+def seconds(value):
+    """WinRT time spans arrive as timedelta (or 100 ns ticks in some versions)."""
+    if value is None:
+        return 0.0
+    return value.total_seconds() if hasattr(value, "total_seconds") else value / 10_000_000
+
+
+def clock(secs):
+    secs = max(0, int(secs))
+    return "%d:%02d" % divmod(secs, 60)
+
+
+# ---- media sessions (Windows' "Global System Media Transport Controls") -----
+class Media(QObject):
+    """Reads the current media session in a background thread and sends commands to it."""
+    state = Signal(dict)
+    cover = Signal(bytes)
+    cover_note = Signal(str)  # what the badge on the cover says
+    failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.loop = asyncio.new_event_loop()
+        self.manager = None
+        self.art_key = None
+        self.stopping = False  # set when the app closes, so this thread stops talking to the card
+        self.hd_covers = True
+        self.hd_cache = {}
+        threading.Thread(target=self.run, daemon=True).start()
+
+    async def upgrade_cover(self, key, original):
+        """Swap the small cover Windows gives us for a large one (up to 3000 px) from iTunes search."""
+        title, artist, album = key
+        if not artist:
+            return
+        limit = match_limit
+        data = self.hd_cache.get(key)
+        if not data:
+            data = await self.loop.run_in_executor(None, find_hd_cover, title, artist, album, original)
+            if limit != match_limit:
+                return  # the setting changed while searching: a newer search takes over
+            if data:  # failures aren't remembered, so a song is retried once the network is up
+                if len(self.hd_cache) >= 20:  # big pictures: keep only a few in memory
+                    self.hd_cache.clear()
+                self.hd_cache[key] = data
+        if self.art_key == key and not self.stopping:  # still the same song
+            if data:
+                self.cover.emit(data)
+                self.cover_note.emit("HD from " + COVER_SOURCES.get(hash(data), "online"))
+            else:
+                self.cover_note.emit("No HD found")
+
+    def run(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self.poll())
+        except Exception:
+            log("media thread stopped:", traceback.format_exc())
+            self.failed.emit("Could not read Windows media controls. Details are in " + LOG_DIR)
+
+    async def poll(self):
+        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
+        self.manager = await Manager.request_async()
+        while not self.stopping:
+            try:
+                info = await self.read()
+                if self.stopping:
+                    break
+                self.state.emit(info)
+                key = (info.get("title"), info.get("artist"), info.get("album"))
+                if info.get("title") and key != self.art_key:
+                    self.art_key = key
+                    small = await self.read_cover()
+                    self.cover.emit(small)
+                    self.cover_note.emit("Searching for HD..." if self.hd_covers and key[1] else "Original")
+                    if self.hd_covers:
+                        self.loop.create_task(self.upgrade_cover(key, trim_spotify(QImage.fromData(small), info.get("app"))))
+            except Exception:
+                log("poll error:", traceback.format_exc())
+            await asyncio.sleep(0.5)
+
+    async def read(self):
+        session = self.manager.get_current_session()
+        if session is None:
+            return {"title": None}
+        props = await session.try_get_media_properties_async()
+        playback = session.get_playback_info()
+        timeline = session.get_timeline_properties()
+        controls = playback.controls
+        status = int(playback.playback_status) if playback.playback_status is not None else 0
+        start, end = seconds(timeline.start_time), seconds(timeline.end_time)
+        position = seconds(timeline.position) - start
+        if status == 4:  # playing: the reported position is from when it was last updated
+            try:
+                updated = timeline.last_updated_time
+                if updated is not None:
+                    now = datetime.datetime.now(updated.tzinfo or datetime.timezone.utc)
+                    position += max(0.0, (now - updated).total_seconds())
+            except Exception:
+                pass
+        repeat = playback.auto_repeat_mode
+        return {
+            "title": props.title or None, "artist": props.artist or "", "album": props.album_title or "",
+            "playing": status == 4, "length": max(0.0, end - start), "position": max(0.0, position),
+            "can_seek": bool(controls.is_playback_position_enabled),
+            "can_prev": bool(controls.is_previous_enabled), "can_next": bool(controls.is_next_enabled),
+            "shuffle": None if not controls.is_shuffle_enabled else bool(playback.is_shuffle_active),
+            "repeat": None if not controls.is_repeat_enabled else (repeat is not None and int(repeat) != 0),
+            "app": session.source_app_user_model_id or "",
+        }
+
+    async def read_cover(self):
+        session = self.manager.get_current_session()
+        if session is None:
+            return b""
+        props = await session.try_get_media_properties_async()
+        if props.thumbnail is None:
+            return b""
+        from winrt.windows.storage.streams import Buffer, DataReader, InputStreamOptions
+        stream = await props.thumbnail.open_read_async()
+        size = int(stream.size)
+        buffer = Buffer(size)
+        await stream.read_async(buffer, size, InputStreamOptions.READ_AHEAD)
+        try:
+            return bytes(buffer)
+        except TypeError:
+            reader = DataReader.from_buffer(buffer)
+            data = bytearray(buffer.length)
+            reader.read_bytes(data)
+            return bytes(data)
+
+    def command(self, name, value=None):
+        if self.manager:
+            asyncio.run_coroutine_threadsafe(self.run_command(name, value), self.loop)
+
+    async def run_command(self, name, value):
+        try:
+            session = self.manager.get_current_session()
+            if session is None:
+                return
+            if name == "toggle":
+                await session.try_toggle_play_pause_async()
+            elif name == "next":
+                await session.try_skip_next_async()
+            elif name == "prev":
+                await session.try_skip_previous_async()
+            elif name == "seek":
+                start = seconds(session.get_timeline_properties().start_time)
+                await session.try_change_playback_position_async(int((start + value) * 10_000_000))
+            elif name == "shuffle":
+                await session.try_change_shuffle_active_async(bool(value))
+            elif name == "repeat":
+                from winrt.windows.media import MediaPlaybackAutoRepeatMode
+                await session.try_change_auto_repeat_mode_async(
+                    MediaPlaybackAutoRepeatMode.LIST if value else MediaPlaybackAutoRepeatMode.NONE)
+        except Exception:
+            log("command", name, "failed:", traceback.format_exc())
+
+
+def simplify(text):
+    """Lower-case, without "(Remastered 2011)", "- Radio Edit", punctuation, etc."""
+    import re
+    text = re.sub(r"[\(\[].*?[\)\]]", " ", (text or "").lower())
+    text = re.split(r" - |feat\.|ft\.", text)[0]
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+def first_artist(text):
+    import re
+    return simplify(re.split(r",|&| x | and |feat", (text or "").lower())[0])
+
+
+def roughly_same(a, b):
+    return bool(a and b) and (a in b or b in a)
+
+
+def same_artist(found, wanted):
+    """True if any one artist is credited on both."""
+    import re
+
+    def names(text):
+        parts = re.split(r",|&|;|/|、| x | and | feat\.? | ft\.? ", (text or "").lower())
+        return [n for n in map(simplify, parts) if n]
+
+    return any(a == b or (min(len(a), len(b)) >= 4 and (a in b or b in a))
+               for a in names(found) for b in names(wanted))
+
+
+def trim_spotify(image, app):
+    """Spotify hands Windows a 300 px picture with its logo in a band underneath and
+    bars at the sides. Keep just the album art."""
+    if "spotify" in (app or "").lower() and image.width() == image.height() == 300:
+        return image.copy(33, 0, 234, 234)
+    return image
+
+
+# How different a found cover may be from the player's own (lower = stricter).
+MATCH_LEVELS = [("Very strict", 14), ("Strict (default)", 22), ("Loose", 32), ("Very loose", 45)]
+match_limit = 22
+
+
+def same_picture(data, original):
+    """True if the downloaded cover is the same artwork as the player's own small one."""
+    found = QImage.fromData(data)
+    if found.isNull() or original.isNull():
+        return False
+    a, b = [i.scaled(16, 16, Qt.IgnoreAspectRatio, Qt.SmoothTransformation) for i in (found, original)]
+    total = 0
+    for x in range(16):
+        for y in range(16):
+            p, q = a.pixelColor(x, y), b.pixelColor(x, y)
+            total += abs(p.red() - q.red()) + abs(p.green() - q.green()) + abs(p.blue() - q.blue())
+    return total / (16 * 16 * 3) < match_limit  # average difference per colour, out of 255
+
+
+def find_apple_cover(title, artist, album, original):
+    """Big album art from Apple's iTunes search (free, no account). Only the artist,
+    album and song title are sent. Returns b"" unless the match is convincing."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    def fetch(url, timeout):
+        request = urllib.request.Request(url, headers={"User-Agent": "NowPlayingFlyout"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+
+    want_artist = first_artist(artist)
+    searches = []
+    if album:
+        searches.append(("album", artist + " " + album, "collectionName", album))
+    searches.append(("song", artist + " " + title, "trackName", title))
+    # Second try without "Remastered", "feat." and extra artists, which can hide a match.
+    searches.append(("song", want_artist + " " + simplify(title), "trackName", title))
+    try:
+        # Japanese releases are often only in Apple's Japanese store.
+        stores = ["US", "JP"]
+        if any("\u3040" <= c <= "\u9fff" for c in title + album):
+            stores.reverse()
+        for store, (entity, term, field, wanted) in [(c, x) for c in stores for x in searches]:
+            query = urllib.parse.urlencode({"term": term, "entity": entity, "media": "music", "limit": 25, "country": store})
+            results = json.loads(fetch("https://itunes.apple.com/search?" + query, 6)).get("results", [])
+            for item in results:
+                if (same_artist(item.get("artistName"), artist)
+                        and roughly_same(simplify(item.get(field)), simplify(wanted)) and item.get("artworkUrl100")):
+                    # Apple returns up to the size asked for; fall back if the big one fails.
+                    for px in (3000, 1500, 1000):
+                        try:
+                            data = fetch(item["artworkUrl100"].replace("100x100bb", "%dx%dbb" % (px, px)), 15)
+                        except OSError as error:
+                            log("cover download failed:", px, error)
+                            continue
+                        if same_picture(data, original):
+                            return data
+    except Exception as error:
+        log("HD cover lookup failed:", type(error).__name__, error)
+    return b""
+
+
+def find_other_cover(site, title, artist, album, original):
+    """Album art from Deezer or the Cover Art Archive (via MusicBrainz), both free."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    def fetch(url):
+        agent = {"User-Agent": "NowPlayingFlyout/1.0 (personal media card)"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=agent), timeout=15) as response:
+            return response.read()
+
+    name = album or title
+    want_album, want_artist = simplify(name), first_artist(artist)
+
+    def matches(found_name, found_artist):
+        return roughly_same(simplify(found_name), want_album) and same_artist(found_artist, artist)
+
+    try:
+        if site == "deezer":
+            kind = "album" if album else "track"
+            query = urllib.parse.urlencode({"q": want_artist + " " + want_album, "limit": 15})
+            for item in json.loads(fetch("https://api.deezer.com/search/%s?%s" % (kind, query))).get("data", []):
+                url = (item if album else item.get("album", {})).get("cover_xl")
+                if url and matches(item.get("title"), item.get("artist", {}).get("name")):
+                    data = fetch(url)
+                    if same_picture(data, original):
+                        return data
+        else:
+            search = '%s:"%s"' % ("release" if album else "recording", name.replace('"', " "))
+            query = urllib.parse.urlencode({"query": search, "fmt": "json", "limit": 10})
+            kind = "release" if album else "recording"
+            found = json.loads(fetch("https://musicbrainz.org/ws/2/%s/?%s" % (kind, query))).get(kind + "s", [])
+            tries = 0
+            for item in found:
+                credit = ", ".join(c.get("name", "") for c in item.get("artist-credit") or [])
+                if not matches(item.get("title") if album else name, credit):
+                    continue
+                releases = [item] if album else item.get("releases", [])[:2]
+                for release in releases:
+                    tries += 1
+                    try:
+                        data = fetch("https://coverartarchive.org/release/%s/front" % release["id"])
+                        if same_picture(data, original):
+                            return data
+                    except OSError:
+                        pass  # this release has no picture
+                    if tries >= 4:
+                        return b""
+    except Exception as error:
+        log(site, "cover lookup failed:", type(error).__name__, error)
+    return b""
+
+
+def square_art(data):
+    """The middle square of a large YouTube thumbnail, where song uploads put the
+    cover. Whether it really is the cover is checked against the player's picture."""
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    image = QImage.fromData(data)
+    w, h = image.width(), image.height()
+    if w <= h or h < 600:
+        return b""
+    out = QByteArray()
+    buffer = QBuffer(out)
+    buffer.open(QIODevice.WriteOnly)
+    image.copy((w - h) // 2, 0, h, h).save(buffer, "PNG")
+    return bytes(out)
+
+
+def find_youtube_cover(title, artist, original):
+    """Look through YouTube's search results for an upload of this song with its cover."""
+    import json
+    import re
+    import urllib.parse
+    import urllib.request
+
+    def fetch(url):
+        headers = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "SOCS=CAI"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as response:
+            return response.read()
+
+    try:
+        query = urllib.parse.urlencode({"search_query": artist + " " + title})
+        page = fetch("https://www.youtube.com/results?" + query).decode("utf-8", "replace")
+        found = re.findall(r'"videoRenderer":\{"videoId":"([\w-]{11})".*?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', page)
+        channels = {}
+        for block in page.split('"videoRenderer":{')[1:]:
+            ids = re.match(r'"videoId":"([\w-]{11})"', block)
+            owner = re.search(r'"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', block)
+            if ids and owner:
+                channels[ids[1]] = json.loads('"%s"' % owner[1])
+        for video, name in found[:15]:
+            name = json.loads('"%s"' % name)
+            channel = channels.get(video, "").replace(" - Topic", "")
+            credited = same_artist(channel, artist) or (first_artist(artist) or "\0") in simplify(name)
+            if simplify(title) not in simplify(name) or not credited:
+                continue
+            try:
+                art = square_art(fetch("https://i.ytimg.com/vi/%s/maxresdefault.jpg" % video))
+            except OSError:
+                continue  # this video has no large thumbnail
+            if art and same_picture(art, original):
+                return art
+    except Exception as error:
+        log("YouTube cover lookup failed:", type(error).__name__, error)
+    return b""
+
+
+COVER_SOURCES = {}  # which site each found picture came from
+SOURCE_NAMES = {"youtube": "YouTube", "apple": "Apple", "deezer": "Deezer", "musicbrainz": "MusicBrainz"}
+
+
+def find_hd_cover(title, artist, album, original):
+    """YouTube first. If it has no match, ask the others and keep the biggest picture."""
+    best, best_width = b"", 0
+    for source in ("youtube", "apple", "deezer", "musicbrainz"):
+        if source == "apple":
+            data = find_apple_cover(title, artist, album, original)
+        elif source == "youtube":
+            data = find_youtube_cover(title, artist, original)
+        else:
+            data = find_other_cover(source, title, artist, album, original)
+        width = QImage.fromData(data).width() if data else 0
+        if width > best_width:
+            best, best_width = data, width
+            COVER_SOURCES[hash(data)] = SOURCE_NAMES[source]
+        # YouTube goes first and is used whenever it has a matching cover.
+        if best_width >= 1500 or (source == "youtube" and best):
+            break
+    log("cover for", title, "is", best_width, "px wide" if best else "(none found)")
+    return best
+
+
+class DemoMedia(QObject):
+    """Made-up song data, for previewing the look without Windows."""
+    state = Signal(dict)
+    cover = Signal(bytes)
+    failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.info = {"title": "A Fairly Long Song Title That Needs Two Lines", "artist": "Some Artist",
+                     "album": "An Album Name", "playing": True, "length": 214.0, "position": 61.0,
+                     "can_seek": True, "can_prev": True, "can_next": True, "shuffle": True, "repeat": False}
+        QTimer.singleShot(300, self.emit_all)
+        self.timer = QTimer(self, interval=500, timeout=self.tick)
+        self.timer.start()
+
+    def emit_all(self):
+        self.state.emit(dict(self.info))
+        image = QImage(300, 300, QImage.Format_RGB32)
+        painter = QPainter(image)
+        gradient = QLinearGradient(0, 0, 300, 300)
+        gradient.setColorAt(0, QColor(250, 120, 60))
+        gradient.setColorAt(1, QColor(90, 40, 180))
+        painter.fillRect(image.rect(), gradient)
+        painter.setPen(QColor(255, 255, 255))
+        painter.setFont(QFont("Sans", 40, QFont.Bold))
+        painter.drawText(image.rect(), Qt.AlignCenter, "DEMO")
+        painter.end()
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.WriteOnly)
+        image.save(buffer, "PNG")
+        self.cover.emit(bytes(data))
+
+    def tick(self):
+        if self.info["playing"]:
+            self.info["position"] = (self.info["position"] + 0.5) % self.info["length"]
+        self.state.emit(dict(self.info))
+
+    def command(self, name, value=None):
+        if name == "toggle":
+            self.info["playing"] = not self.info["playing"]
+        elif name == "seek":
+            self.info["position"] = value
+        elif name in ("shuffle", "repeat"):
+            self.info[name] = bool(value)
+        self.state.emit(dict(self.info))
+
+
+# ---- system volume ---------------------------------------------------------
+class Volume:
+    """Master volume of the default playback device (via pycaw); None when unavailable."""
+
+    def __init__(self):
+        self.endpoint = None
+        self.meter = None
+        self.device_id = None
+        self.demo = [50, False] if DEMO else None
+        self.connect()
+
+    def connect(self):
+        if self.demo:
+            return
+        try:
+            from ctypes import POINTER, cast
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, IAudioMeterInformation
+            speakers = AudioUtilities.GetSpeakers()
+            device = getattr(speakers, "_dev", speakers)
+            self.device_id = device.GetId()
+            if hasattr(speakers, "EndpointVolume"):
+                self.endpoint = speakers.EndpointVolume
+            else:
+                self.endpoint = cast(device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None),
+                                     POINTER(IAudioEndpointVolume))
+            try:
+                self.meter = cast(device.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None),
+                                  POINTER(IAudioMeterInformation))
+            except Exception:
+                self.meter = None
+                log("level meter unavailable:", traceback.format_exc())
+        except Exception:
+            self.endpoint = self.meter = None
+            log("volume unavailable:", traceback.format_exc())
+
+    def follow_default(self):
+        """Switch over when Windows' default playback device changes (e.g. headset plugged in)."""
+        if self.demo:
+            return
+        try:
+            from pycaw.pycaw import AudioUtilities
+            speakers = AudioUtilities.GetSpeakers()
+            if getattr(speakers, "_dev", speakers).GetId() != self.device_id:
+                self.connect()
+        except Exception:
+            pass
+
+    def peak(self):
+        """How loud the output is right now, 0..1 (None when unavailable)."""
+        if self.demo:
+            t = _now()
+            return abs(math.sin(t * 2.1)) * (0.55 + 0.4 * abs(math.sin(t * 7.3)))
+        if self.meter is None:
+            return None
+        try:
+            return float(self.meter.GetPeakValue())
+        except Exception:
+            return None
+
+    def get(self):
+        if self.demo:
+            return tuple(self.demo)
+        try:
+            return round(self.endpoint.GetMasterVolumeLevelScalar() * 100), bool(self.endpoint.GetMute())
+        except Exception:
+            self.connect()  # default device may have changed
+            return None
+
+    def set(self, percent):
+        if self.demo:
+            self.demo[0] = percent
+            return
+        try:
+            self.endpoint.SetMasterVolumeLevelScalar(max(0, min(100, percent)) / 100, None)
+        except Exception:
+            self.connect()
+
+
+class AudioWatcher:
+    """Reads the volume, the live level and the default device on its own thread.
+    Windows' audio calls can stall for seconds while a wireless headset drops out
+    or reconnects; doing them here means the card itself never freezes. Has the
+    same get / set / peak methods as Volume, answered from the latest readings."""
+
+    def __init__(self):
+        self.state = None   # (percent, muted), or None when there's no volume control
+        self.level = None
+        self.wanted = None  # a volume change for the thread to apply
+        self.ready = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+        self.ready.wait(3)
+
+    def run(self):
+        import time
+        if not DEMO:
+            try:
+                import comtypes
+                comtypes.CoInitializeEx(0)  # this thread talks to Windows audio (COM) itself
+            except OSError:
+                pass  # already set up for this thread (importing comtypes does that)
+        volume = Volume()
+        tick = 0
+        while True:
+            try:
+                wanted, self.wanted = self.wanted, None
+                if wanted is not None:
+                    volume.set(wanted)
+                if tick % 17 == 0 or wanted is not None:  # volume about every 0.7 s
+                    self.state = volume.get()
+                self.level = volume.peak()
+                if tick % 75 == 74:  # every 3 s: follow a new default device
+                    volume.follow_default()
+            except Exception:
+                log("audio thread:", traceback.format_exc())
+                time.sleep(1)
+            if tick == 0:
+                self.ready.set()
+            tick += 1
+            time.sleep(0.04)
+
+    def get(self):
+        return self.state
+
+    def peak(self):
+        return self.level
+
+    def set(self, percent):
+        percent = max(0, min(100, int(percent)))
+        self.wanted = percent
+        if self.state:
+            self.state = (percent, self.state[1])
+
+    def follow_default(self):
+        pass  # the thread does this
+
+
+# ---- keep-awake tone -------------------------------------------------------
+class KeepAwake(QObject):
+    """Loops a very quiet 15 Hz tone (too low to hear) on the default output, so
+    headsets that power off after a stretch of silence stay on. Uses Windows'
+    own sound player, so no extra download is needed."""
+
+    def __init__(self):
+        super().__init__()
+        self.running = False
+        # Started again every 10 s, to follow a newly plugged-in or reconnected device.
+        self.timer = QTimer(self, interval=10000, timeout=self.play)
+
+    def set_on(self, on):
+        if on and not self.running:
+            self.running = True
+            self.play()
+            self.timer.start()
+        elif not on and self.running:
+            self.running = False
+            self.timer.stop()
+            if not DEMO:
+                import winsound
+                winsound.PlaySound(None, 0)
+
+    def play(self):
+        if DEMO:
+            return
+        try:
+            import winsound
+            path = os.path.join(LOG_DIR, "keepawake.wav")
+            if not os.path.exists(path):
+                import wave
+                os.makedirs(LOG_DIR, exist_ok=True)
+                rate = 48000
+                samples = [int(TONE_LEVEL * 32767 * math.sin(2 * math.pi * TONE_HZ * i / rate)) for i in range(rate)]
+                with wave.open(path, "wb") as out:
+                    out.setnchannels(2)
+                    out.setsampwidth(2)
+                    out.setframerate(rate)
+                    out.writeframes(b"".join(struct.pack("<hh", v, v) for v in samples))
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC
+                               | winsound.SND_LOOP | winsound.SND_NODEFAULT)
+        except Exception:
+            log("keep-awake tone failed:", traceback.format_exc())
+
+
+# ---- bass, treble and surround (through Equalizer APO) --------------------
+# Sound modes. Each is a recipe for the headphone virtualizer:
+#   front  - how much of the sides reaches the far ear (virtual speakers in front)
+#   shadow - how much treble the head takes away on its way to the far ear (dB)
+#   rear   - how loud the recording's ambience plays from the virtual rear speakers
+#   room   - how strong the room's reflections are, size - how big the room is
+#   dialog - lift for voices in the middle (the 700 Hz - 5 kHz speech range)
+SOUND_MODES = {
+    "music": dict(front=0.7, shadow=-9, rear=0.45, room=1.0, size=1.0, dialog=0.0),
+    "movie": dict(front=0.7, shadow=-9, rear=0.6, room=1.2, size=1.6, dialog=0.25),
+    "game": dict(front=0.9, shadow=-12, rear=0.3, room=0.6, size=0.8, dialog=0.0),
+    "voice": dict(front=0.5, shadow=-9, rear=0.15, room=0.35, size=0.8, dialog=0.35),
+}
+MODE_LABELS = [("off", "Off"), ("music", "Music"), ("movie", "Movie"), ("game", "Game"), ("voice", "Voice")]
+MODE_TIPS = {"off": "No headphone surround: the sound plays as recorded",
+             "music": "Music from virtual speakers in front of you, the recording's space around you",
+             "movie": "A bigger room and clearer dialogue, for films and shows",
+             "game": "Sharper left/right placement and a small room, for hearing where things are",
+             "voice": "Voices up front and clear, little room: podcasts, calls, videos"}
+# Tone styles, used while a sound mode is on (our own takes on "balanced",
+# "warm" and "detailed" headphone tunings).
+TONE_STYLES = {
+    "natural": ["Filter: ON LSC Fc 80 Hz Gain 1.5 dB Q 0.71", "Filter: ON PK Fc 350 Hz Gain -1 dB Q 1",
+                "Filter: ON HSC Fc 9000 Hz Gain 1.5 dB Q 0.71"],
+    "warm": ["Filter: ON LSC Fc 120 Hz Gain 3 dB Q 0.71", "Filter: ON PK Fc 350 Hz Gain -0.5 dB Q 1",
+             "Filter: ON HSC Fc 6000 Hz Gain -1.5 dB Q 0.71"],
+    "bright": ["Filter: ON LSC Fc 80 Hz Gain 0.5 dB Q 0.71", "Filter: ON PK Fc 3000 Hz Gain 1.5 dB Q 1",
+               "Filter: ON HSC Fc 8000 Hz Gain 3 dB Q 0.71"],
+}
+STYLE_LABELS = [("natural", "Natural"), ("warm", "Warm"), ("bright", "Bright")]
+STYLE_TIPS = {"natural": "Even and true, with a touch of low bass and air",
+              "warm": "Fuller low end and a softer top: relaxed, smooth",
+              "bright": "More detail and sparkle up top"}
+
+# Where each wall reflection of the virtual room arrives: (name, ms, strength, from which side)
+ROOM = [("W0", 7.1, 0.18, "L"), ("W1", 9.3, 0.14, "R"), ("W2", 13.7, 0.12, "L"),
+        ("W3", 17.9, 0.10, "R"), ("W4", 23.5, 0.08, "L"), ("W5", 31.0, 0.06, "R"),   # left ear
+        ("Y0", 7.9, 0.18, "R"), ("Y1", 10.1, 0.14, "L"), ("Y2", 14.9, 0.12, "R"),
+        ("Y3", 19.3, 0.10, "L"), ("Y4", 25.1, 0.08, "R"), ("Y5", 33.7, 0.06, "L")]   # right ear
+
+
+def surround_lines(mode, style):
+    """Equalizer APO lines for a headphone virtualizer in the style of the big-name
+    ones, built so it stays clean:
+      - the CENTRE (what's the same in both ears: vocals, bass, kick) passes
+        through untouched, so it can't get muddy or drowned out;
+      - only the SIDES part, S = (L-R)/2, is placed in space: virtual front
+        speakers (the far ear hears it a quarter millisecond later, treble
+        shadowed by the head) and virtual rear speakers playing the recording's
+        ambience (later, softer on top, with a "behind you" cue);
+      - a room: early reflections off virtual walls, a different pattern in each
+        ear, so it feels big and wide rather than echoey;
+      - an optional dialogue lift and a tone style.
+    Measured with steady noise: centred sound stays within about 1 dB in every
+    octave (apart from the intended dialogue lift and tone style).
+    Equalizer APO wants "+-" for a negative factor; "-" alone misreads."""
+    p = SOUND_MODES[mode]
+    room = [(n, d * p["size"], g * p["room"], src) for n, d, g, src in ROOM]
+    copies = ["VS=0.5*L+-0.5*R", "VE=0.5*L+-0.5*R", "VF=0.5*L+-0.5*R", "VG=0.5*R+-0.5*L", "VH=0.5*R+-0.5*L"]
+    copies += ["%s=%s" % (n, src) for n, _, _, src in room]
+    if p["dialog"]:
+        copies.append("VD=0.5*L+0.5*R")
+    lines = ["Copy: " + " ".join(copies),
+             "Channel: VS", "Delay: 0.26 ms", "Filter: ON HSC Fc 1500 Hz Gain %g dB Q 0.71" % p["shadow"],
+             "Channel: VE VF VG VH",
+             "Filter: ON HP Fc 150 Hz", "Filter: ON LP Fc 9000 Hz",
+             "Filter: ON PK Fc 1000 Hz Gain 1 dB Q 1", "Filter: ON PK Fc 9000 Hz Gain -6 dB Q 1.5",
+             "Channel: VE", "Delay: 12 ms",
+             "Channel: VF", "Delay: 12.6 ms", "Filter: ON HSC Fc 1200 Hz Gain -12 dB Q 0.71",
+             "Channel: VG", "Delay: 15 ms",
+             "Channel: VH", "Delay: 15.6 ms", "Filter: ON HSC Fc 1200 Hz Gain -12 dB Q 0.71",
+             "Channel: " + " ".join(n for n, _, _, _ in room),
+             "Filter: ON HP Fc 200 Hz", "Filter: ON LP Fc 6000 Hz"]
+    for n, delay, _, _ in room:
+        lines += ["Channel: " + n, "Delay: %.2f ms" % delay]
+    if p["dialog"]:
+        lines += ["Channel: VD", "Filter: ON HP Fc 700 Hz", "Filter: ON LP Fc 5000 Hz"]
+    lines.append("Channel: all")
+    rear = p["rear"]
+    left = "L+%g*VS+%g*VE+%g*VH" % (-p["front"], rear, round(rear * 0.6, 3))
+    right = "R+%g*VS+%g*VG+%g*VF" % (p["front"], rear, round(rear * 0.6, 3))
+    left += "".join("+%g*%s" % (round(g, 3), n) for n, _, g, _ in room if n[0] == "W")
+    right += "".join("+%g*%s" % (round(g, 3), n) for n, _, g, _ in room if n[0] == "Y")
+    if p["dialog"]:
+        left += "+%g*VD" % p["dialog"]
+        right += "+%g*VD" % p["dialog"]
+    lines.append("Copy: L=%s R=%s" % (left, right))
+    return lines + TONE_STYLES.get(style, [])
+
+
+class Effects:
+    """Windows has no built-in equaliser, so these are applied by the free
+    Equalizer APO: the card writes its own small file into Equalizer APO's
+    config folder and includes it from config.txt (Equalizer APO picks up
+    changes straight away)."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.bass = int(settings.value("bass", 0))
+        self.treble = int(settings.value("treble", 0))
+        self.loudness = int(settings.value("loudness", 0))
+        self.ceiling = float(settings.value("ceiling", LIMITER_CEILING_DB))
+        # Sound mode; older versions only had an on/off Surround switch (= Music).
+        mode = settings.value("sound_mode", None)
+        if mode not in dict(MODE_LABELS):
+            mode = "music" if flag(settings, "surround") else "off"
+        self.mode = mode
+        style = settings.value("tone_style", "natural")
+        self.style = style if style in TONE_STYLES else "natural"
+        self.leveler = flag(settings, "leveler")
+        self.limiter_checked = (0.0, False)
+        self.error = ""
+
+    @property
+    def surround(self):
+        return self.mode != "off"
+
+    @staticmethod
+    def config_dir():
+        if DEMO:
+            return None
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\EqualizerAPO", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                for name in ("ConfigPath", "InstallPath"):
+                    try:
+                        path = winreg.QueryValueEx(key, name)[0]
+                    except OSError:
+                        continue
+                    if name == "InstallPath":
+                        path = os.path.join(path, "config")
+                    if os.path.isdir(path):
+                        return path
+        except OSError:
+            pass
+        return None
+
+    def available(self):
+        return DEMO or self.config_dir() is not None
+
+    def text(self):
+        lines = ["# Written by Music Flyout for Windows. Change these from its card; edits here get overwritten."]
+        loud_high = self.loudness / 2
+        boost = max(0, max(0, self.bass) + self.loudness, max(0, self.treble) + loud_high)
+        # The limiter is always on when it's installed: it does nothing until a peak
+        # would go above the ceiling you set on the level bar, then holds just that
+        # peak down (and any filter can nudge peaks over the top, even cuts).
+        limiter = self.limiter_ready()
+        if not limiter:
+            # No limiter: turn everything down by part of the biggest boost so loud
+            # songs have some room before they distort.
+            headroom = round(boost * HEADROOM_SHARE) + (1 if self.surround else 0)
+            if headroom:
+                lines.append("Preamp: -%d dB" % headroom)
+        if self.bass:
+            lines.append("Filter: ON LSC Fc 105 Hz Gain %d dB Q 0.71" % self.bass)
+        if self.treble:
+            lines.append("Filter: ON HSC Fc 7000 Hz Gain %d dB Q 0.71" % self.treble)
+        if self.loudness:
+            # Like the loudness knob on a stereo: lifts the deepest bass and the top
+            # treble, which our ears lose first when music is quiet. Below zero it
+            # does the opposite and softens them.
+            lines.append("Filter: ON LSC Fc 60 Hz Gain %d dB Q 0.71" % self.loudness)
+            lines.append("Filter: ON HSC Fc 10000 Hz Gain %g dB Q 0.71" % loud_high)
+        if self.bass > 0 or self.loudness > 0:
+            # Bass boosts also push the deep rumble below ~25 Hz, which headphones
+            # can barely play but which still makes their speakers move a lot (and
+            # crackle on heavy kicks at high volume). Trim just that; kicks and 808s
+            # (45 Hz and up) keep their punch.
+            lines.append("Filter: ON HP Fc 25 Hz")
+        if self.mode in SOUND_MODES:
+            lines += surround_lines(self.mode, self.style)
+        if limiter:
+            # Last in line: keeps the full loudness but holds back just the peaks that
+            # would go over the top and crackle. LoudMax's dials run -30..0 dB as 0..1.
+            ceiling = max(CEILING_LOWEST_DB, min(0.0, self.ceiling))
+            # Volume leveler (like Dolby's): the limiter's threshold goes down, which
+            # lifts everything by that much while the loud parts stay held at the
+            # ceiling, so quiet passages come up closer to the loud ones.
+            threshold = LEVELER_DB if self.leveler else 0.0
+            lines.append('VSTPlugin: Library %s Thresh %.6f Output %.6f "Fader Link" 0 "ISP Detection" 1 '
+                         '"Large GUI" 0' % (LIMITER_DLL, 1 + threshold / 30, 1 + ceiling / 30))
+        return "\n".join(lines) + "\n"
+
+    def limiter_ready(self):
+        """Is LoudMax in Equalizer APO's plugin folder? (Re-checked at most every 5 s.)"""
+        checked_at, ready = self.limiter_checked
+        now = _now()
+        if now - checked_at > 5:
+            folder = self.config_dir()
+            ready = bool(folder) and os.path.exists(os.path.join(os.path.dirname(folder), "VSTPlugins", LIMITER_DLL))
+            self.limiter_checked = (now, ready)
+        return ready
+
+    def apply(self):
+        self.settings.setValue("bass", self.bass)
+        self.settings.setValue("treble", self.treble)
+        self.settings.setValue("loudness", self.loudness)
+        self.settings.setValue("ceiling", self.ceiling)
+        self.settings.setValue("sound_mode", self.mode)
+        self.settings.setValue("tone_style", self.style)
+        self.settings.setValue("surround", self.surround)  # kept for older versions
+        self.settings.setValue("leveler", self.leveler)
+        folder = self.config_dir()
+        if not folder:
+            return False
+        try:
+            with open(os.path.join(folder, EQ_FILE), "w", encoding="utf-8") as f:
+                f.write(self.text())
+            main = os.path.join(folder, "config.txt")
+            existing = ""
+            if os.path.exists(main):
+                with open(main, encoding="utf-8", errors="replace") as f:
+                    existing = f.read()
+            if EQ_FILE.lower() not in existing.lower():
+                with open(main, "a", encoding="utf-8") as f:
+                    f.write(("\n" if existing and not existing.endswith("\n") else "") + "Include: " + EQ_FILE + "\n")
+            self.error = ""
+            return True
+        except OSError as error:
+            log("could not write Equalizer APO settings:", traceback.format_exc())
+            self.error = "Could not save to Equalizer APO's folder (%s)." % error.strerror
+            return False
+
+
+# ---- headset play/pause button ---------------------------------------------
+class HeadsetButton(QObject):
+    """Counts presses of the play/pause button (headset or keyboard media key) and
+    reports how many came in a row: Windows gets no say, so the presses don't also
+    reach the music app."""
+    pressed = Signal()
+    clicks = Signal(int)
+    other_key = Signal()  # volume up/down/mute, next, previous: passed on, just noticed
+
+    def __init__(self, enabled=True):
+        super().__init__()
+        self.enabled = enabled
+        self.count = 0
+        self.down = False
+        self.timer = QTimer(self, singleShot=True, interval=CLICK_GAP_MS, timeout=self.finish)
+        self.pressed.connect(self.on_press)
+        if sys.platform == "win32" and not DEMO:
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def on_press(self):
+        self.count += 1
+        self.timer.start()
+
+    def finish(self):
+        count, self.count = self.count, 0
+        if count:
+            log("headset button: %d press%s" % (count, "" if count == 1 else "es"))
+            self.clicks.emit(min(count, 5))
+
+    def run(self):
+        """A low-level keyboard hook, in its own thread with its own message loop."""
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        lresult = ctypes.c_ssize_t
+        hookproc = ctypes.WINFUNCTYPE(lresult, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+        class KeyInfo(ctypes.Structure):
+            _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+        user32.SetWindowsHookExW.argtypes = (ctypes.c_int, hookproc, wintypes.HINSTANCE, wintypes.DWORD)
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.CallNextHookEx.argtypes = (ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user32.CallNextHookEx.restype = lresult
+        user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+        kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        vk_play_pause, keydown, syskeydown = 0xB3, 0x0100, 0x0104
+        other_keys = (0xAD, 0xAE, 0xAF, 0xB0, 0xB1)  # mute, volume down/up, next, previous
+
+        def on_key(code, wparam, lparam):
+            try:
+                if code == 0 and self.enabled:
+                    key = ctypes.cast(lparam, ctypes.POINTER(KeyInfo)).contents
+                    if key.vkCode == vk_play_pause:
+                        if wparam in (keydown, syskeydown):
+                            if not self.down:  # ignore auto-repeat while held
+                                self.down = True
+                                self.pressed.emit()
+                        else:
+                            self.down = False
+                        return 1  # handled here
+                if code == 0 and wparam in (keydown, syskeydown):
+                    key = ctypes.cast(lparam, ctypes.POINTER(KeyInfo)).contents
+                    if key.vkCode in other_keys:
+                        self.other_key.emit()
+            except Exception:
+                pass
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
+        self.hook_proc = hookproc(on_key)  # keep a reference, or Python frees it
+        module = kernel32.GetModuleHandleW(None)
+        user32.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
+        user32.SetTimer.argtypes = (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)
+        user32.SetTimer.restype = ctypes.c_size_t
+        hook = user32.SetWindowsHookExW(13, self.hook_proc, module, 0)  # WH_KEYBOARD_LL
+        if not hook:
+            log("headset button hook failed, error", ctypes.get_last_error())
+            return
+        # Windows silently throws a keyboard hook away if the app is ever too busy to
+        # answer it in time (e.g. while redrawing the card for a new song), and the
+        # button then just stops working. So the hook is re-attached every 3 s: the
+        # new one goes in first, then the old one comes out, so there's no gap.
+        user32.SetTimer(None, 0, 3000, None)
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0113:  # WM_TIMER
+                fresh = user32.SetWindowsHookExW(13, self.hook_proc, module, 0)
+                if fresh:
+                    user32.UnhookWindowsHookEx(hook)
+                    hook = fresh
+                continue
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
+# ---- Windows' own volume / media popup -------------------------------------
+class WindowsFlyout(QObject):
+    """Keeps Windows' own volume and media popup out of the way while this app
+    runs, so only this card shows. Windows 10 draws that popup in a hidden
+    "NativeHWNDHost" window; minimizing that window stops it from appearing (the
+    same trick tools like HideVolumeOSD use). Restored when the app quits."""
+
+    def __init__(self, enabled=True):
+        super().__init__()
+        self.hwnd = None
+        self.user32 = None
+        if sys.platform == "win32" and not DEMO:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32")
+            user32.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+            user32.FindWindowExW.restype = wintypes.HWND
+            for name in ("IsWindow", "IsIconic"):
+                getattr(user32, name).argtypes = (wintypes.HWND,)
+            user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+            self.user32 = user32
+        # Checked often: the popup's window only appears the first time a volume or
+        # media key is used, and comes back new whenever Explorer restarts.
+        self.timer = QTimer(self, interval=250, timeout=self.check)
+        self.set_enabled(enabled)
+
+    def find(self):
+        user32, host = self.user32, None
+        while True:
+            host = user32.FindWindowExW(None, host, "NativeHWNDHost", None)
+            if not host:
+                return None
+            if user32.FindWindowExW(host, None, "DirectUIHWND", None):
+                return host
+
+    def check(self):
+        try:
+            if not self.hwnd or not self.user32.IsWindow(self.hwnd):
+                self.hwnd = self.find()
+                if self.hwnd:
+                    log("hiding Windows' own volume popup")
+            if self.hwnd and not self.user32.IsIconic(self.hwnd):
+                self.user32.ShowWindow(self.hwnd, 6)  # SW_MINIMIZE
+        except Exception:
+            log("could not hide Windows' volume popup:", traceback.format_exc())
+            self.timer.stop()
+
+    def set_enabled(self, on):
+        self.enabled = on
+        if not self.user32:
+            return
+        if on:
+            self.check()
+            self.timer.start()
+        else:
+            self.restore()
+
+    def restore(self):
+        """Give Windows its popup back."""
+        self.timer.stop()
+        if self.user32 and self.hwnd and self.user32.IsWindow(self.hwnd):
+            self.user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
+            self.user32.ShowWindow(self.hwnd, 0)  # SW_HIDE: it shows itself again when needed
+        self.hwnd = None
+
+
+# ---- widgets ---------------------------------------------------------------
+class JumpSlider(QSlider):
+    """Clicking the bar jumps straight to that spot (and you can keep dragging)."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+            if not handle.contains(event.position().toPoint()):
+                groove = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderGroove, self)
+                span = max(1, groove.width() - handle.width())
+                x = int(event.position().x() - groove.x() - handle.width() / 2)
+                value = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), max(0, min(span, x)), span)
+                self.setValue(value)
+                self.sliderMoved.emit(value)
+        super().mousePressEvent(event)
+
+
+class ToneSlider(JumpSlider):
+    """A -12..+12 slider that fills from the middle (0) out to the knob, so you can
+    see at a glance whether something is boosted or cut."""
+
+    def __init__(self, owner):
+        super().__init__(Qt.Horizontal)
+        self.owner = owner
+        self.setObjectName("tone")
+
+    def paintEvent(self, event):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        groove = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+        span = max(1, groove.width() - handle.width())
+
+        def x_of(value):
+            return groove.x() + handle.width() / 2 + QStyle.sliderPositionFromValue(
+                self.minimum(), self.maximum(), value, span)
+
+        zero, here = x_of(max(self.minimum(), 0)), x_of(self.value())
+        height = self.owner.px(4)
+        top = groove.center().y() - height / 2 + 0.5
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 120))  # small tick marking 0
+        painter.drawRect(QRectF(zero - 0.75, top - self.owner.px(3), 1.5, height + 2 * self.owner.px(3)))
+        if abs(here - zero) > 0.5:
+            painter.setBrush(QColor(*(round(255 * min(1, v)) for v in self.owner.accent)))
+            painter.drawRoundedRect(QRectF(min(zero, here), top, abs(here - zero), height), height / 2, height / 2)
+        painter.end()
+        super().paintEvent(event)
+
+
+class Cover(QWidget):
+    """The cover picture with rounded corners and a soft shadow."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.size_px = ART_SIZE
+        self.pixmap = None
+        self.scaled_cache = (None, None)
+        self.setMouseTracking(True)
+        self.set_cover_size(ART_SIZE)
+
+    def scaled_pixmap(self, size):
+        """The cover at exactly `size` screen pixels. Shrinking a big picture in
+        halving steps keeps it crisp (one big jump makes it grainy)."""
+        ratio = self.devicePixelRatioF()
+        key = (id(self.pixmap), size, ratio)
+        if self.scaled_cache[0] == key:
+            return self.scaled_cache[1]
+        target = max(1, round(size * ratio))
+        image = self.pixmap.toImage()
+        side = min(image.width(), image.height())
+        image = image.copy((image.width() - side) // 2, (image.height() - side) // 2, side, side)  # square crop
+        while image.width() >= 2 * target:
+            image = image.scaled(image.width() // 2, image.height() // 2, Qt.IgnoreAspectRatio,
+                                 Qt.SmoothTransformation)
+        result = QPixmap.fromImage(image.scaled(target, target, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+        result.setDevicePixelRatio(ratio)
+        self.scaled_cache = (key, result)
+        return result
+
+    def margin(self):
+        return 2 + round(self.size_px * 0.035)
+
+    def set_cover_size(self, size):
+        self.size_px = int(size)
+        total = self.size_px + 2 * self.margin()
+        self.setFixedSize(total, total)
+        self.update()
+
+    def radius(self):
+        return max(4, round(max(10 * self.owner.scale, self.size_px * 0.03)))
+
+    def cover_rect(self):
+        m = self.margin()
+        return QRect(m, m, self.size_px, self.size_px)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        m, size, r = self.margin(), self.size_px, self.radius()
+        painter.setPen(Qt.NoPen)
+        for i in range(8, 0, -1):  # soft, slightly dropped shadow
+            grow = (m - 1) * i / 8
+            painter.setBrush(QColor(0, 0, 0, 13))
+            painter.drawRoundedRect(QRectF(m - grow, m - grow + grow * 0.45, size + 2 * grow, size + 2 * grow),
+                                    r + grow, r + grow)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(m, m, size, size), r, r)
+        painter.setClipPath(path)
+        if self.pixmap and not self.pixmap.isNull():
+            painter.drawPixmap(m, m, self.scaled_pixmap(size))
+        else:
+            painter.fillRect(QRect(m, m, size, size), QColor(255, 255, 255, 26))
+
+
+class LevelMeter(QWidget):
+    """A thin bar showing how loud the audio is right now, with a peak marker, and
+    a handle you can drag to set the ceiling: the loudest the limiter lets the
+    sound get (the red-tinted part above it is what gets held back)."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.level = self.hold = 0.0
+        self.hold_until = 0.0
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.refresh_tip()
+
+    def adjustable(self):
+        return self.owner.effects.limiter_ready()
+
+    def x_for(self, db):
+        return self.width() * max(0.0, min(1.0, (db + METER_RANGE_DB) / METER_RANGE_DB))
+
+    def db_at(self, x):
+        db = x / max(1, self.width()) * METER_RANGE_DB - METER_RANGE_DB
+        return round(max(CEILING_LOWEST_DB, min(0.0, db)) * 2) / 2  # half-dB steps
+
+    def refresh_tip(self):
+        if self.owner.effects.limiter_ready():
+            self.setToolTip("How loud the sound is right now. Drag the white handle to set the loudest it may "
+                            "get (now %.1f dB); double-click to reset to %.1f dB."
+                            % (self.owner.effects.ceiling, LIMITER_CEILING_DB))
+            self.setCursor(Qt.SizeHorCursor)
+        else:
+            self.setToolTip("How loud the sound is right now")
+            self.unsetCursor()
+
+    def drag_to(self, event):
+        if not self.adjustable():
+            return
+        db = self.db_at(event.position().x())
+        self.owner.set_ceiling(db)
+        from PySide6.QtWidgets import QToolTip
+        QToolTip.showText(event.globalPosition().toPoint(), "Loudest: %.1f dB" % db, self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_to(event)
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self.drag_to(event)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.adjustable():
+            self.owner.set_ceiling(LIMITER_CEILING_DB)
+        event.accept()
+
+    def set_peak(self, peak):
+        target = 0.0
+        if peak and peak > 0:
+            target = max(0.0, min(1.0, (20 * math.log10(peak) + METER_RANGE_DB) / METER_RANGE_DB))
+        self.level = max(target, self.level - 0.03)  # rises at once, falls gently
+        now = _now()
+        if self.level >= self.hold:
+            self.hold, self.hold_until = self.level, now + 1.0
+        elif now > self.hold_until:
+            self.hold = max(self.level, self.hold - 0.015)
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        full = QRectF(self.rect())
+        bar_h = max(2.0, self.owner.px(3))
+        rect = QRectF(0, (full.height() - bar_h) / 2, full.width(), bar_h)  # the bar sits in the middle
+        radius = bar_h / 2
+        painter.setBrush(QColor(255, 255, 255, 51))
+        painter.drawRoundedRect(rect, radius, radius)
+        adjustable = self.adjustable()
+        cx = self.x_for(self.owner.effects.ceiling)
+        if adjustable:  # above the ceiling: what the limiter holds back
+            painter.setBrush(QColor(255, 110, 100, 70))
+            painter.drawRoundedRect(QRectF(cx, rect.y(), rect.width() - cx, bar_h), radius, radius)
+        r, g, b = (round(255 * min(1, v)) for v in self.owner.accent)
+        if self.level > 0.005:
+            fill = QLinearGradient(0, 0, rect.width(), 0)
+            fill.setColorAt(0, QColor(r, g, b))
+            fill.setColorAt(0.85, QColor(r, g, b))
+            fill.setColorAt(1, QColor(255, 110, 100))  # the very top turns red
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(0, rect.y(), max(bar_h, rect.width() * self.level), bar_h),
+                                    radius, radius)
+        if self.hold > 0.02:
+            x = min(rect.width() - 2, rect.width() * self.hold)
+            painter.setBrush(QColor(255, 255, 255, 150))
+            painter.drawRect(QRectF(x - 1, rect.y(), 2, bar_h))
+        if adjustable:  # the ceiling handle: a small white pill across the bar
+            w = max(3.0, self.owner.px(4))
+            x = max(0.0, min(full.width() - w, cx - w / 2))
+            painter.setBrush(QColor(0, 0, 0, 60))
+            painter.drawRoundedRect(QRectF(x - 1, 0, w + 2, full.height()), w / 2 + 1, w / 2 + 1)
+            painter.setBrush(QColor(255, 255, 255, 235))
+            painter.drawRoundedRect(QRectF(x, 1, w, full.height() - 2), w / 2, w / 2)
+
+
+def shadowed(widget):
+    shadow = QGraphicsDropShadowEffect(widget)
+    shadow.setBlurRadius(6)
+    shadow.setOffset(0, 1)
+    shadow.setColor(QColor(0, 0, 0, 160))
+    widget.setGraphicsEffect(shadow)
+    return widget
+
+
+def label(name):
+    widget = QLabel()
+    widget.setObjectName(name)
+    widget.setMouseTracking(True)
+    return shadowed(widget)
+
+
+def wrap_lines(text, metrics, width, max_lines):
+    """Break text into at most max_lines lines that fit width (also for text without
+    spaces, like Japanese), cutting the last line off with an ellipsis if needed."""
+    lines, current = [], ""
+    pieces = []
+    for word in text.split(" "):
+        if metrics.horizontalAdvance(word) <= width:
+            pieces.append(word)
+        else:  # too long on its own: allow breaks between characters
+            pieces.extend(list(word) if not pieces or True else [word])
+            pieces.append(None)  # marks the end of a character run
+    joiner = " "
+    for piece in pieces:
+        if piece is None:
+            joiner = " "
+            continue
+        candidate = current + (joiner if current else "") + piece
+        if metrics.horizontalAdvance(candidate) <= width or not current:
+            current = candidate
+        else:
+            lines.append(current)
+            current = piece
+        joiner = "" if len(piece) == 1 and metrics.horizontalAdvance(piece) > 0 and \
+            not piece.isascii() else " "
+    if current:
+        lines.append(current)
+    if len(lines) > max_lines:
+        rest = " ".join(lines[max_lines - 1:])
+        lines = lines[:max_lines - 1] + [metrics.elidedText(rest, Qt.ElideRight, width)]
+    return lines or [""]
+
+
+class TextLabel(QLabel):
+    """Wraps onto up to `lines` lines, then cuts off with an ellipsis."""
+
+    def __init__(self, name, lines):
+        super().__init__()
+        self.setObjectName(name)
+        self.full = ""
+        self.lines = lines
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        shadowed(self)
+
+    def set_full_text(self, text):
+        self.full = text or ""
+        self.setToolTip(self.full)
+        self.relayout()
+
+    def relayout(self):
+        metrics = self.fontMetrics()
+        width = self.width()
+        lines = wrap_lines(self.full, metrics, width, self.lines) if width > 20 else [self.full]
+        text = "\n".join(lines)
+        if text != self.text():
+            self.setText(text)
+        height = metrics.lineSpacing() * len(lines) + 2
+        if self.height() != height or self.minimumHeight() != height:
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (event.Type.FontChange, event.Type.StyleChange):
+            QTimer.singleShot(0, self.relayout)
+
+
+def button(role, text, tip, action, checkable=False):
+    widget = QPushButton(text)
+    widget.setProperty("role", role)
+    widget.setToolTip(tip)
+    widget.setCursor(Qt.PointingHandCursor)
+    widget.setFocusPolicy(Qt.NoFocus)
+    widget.setCheckable(checkable)
+    widget.clicked.connect(action)
+    return widget
+
+
+class Flyout(QWidget):
+    def __init__(self, media, volume, settings, effects, keep_awake):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
+        self.media, self.volume_ctl = media, volume
+        self.settings, self.effects, self.keep_awake_tone = settings, effects, keep_awake
+        self.setWindowTitle(APP_NAME)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.scale = 1.0
+        self.side = False
+        self.info = {}
+        self.last_key = None
+        self.first_state = True
+        self.backdrop = None
+        self.accent = DEFAULT_ACCENT
+        self.seek_guard_until = 0.0
+        self.syncing = False
+        self.cover_drag = None
+        self.cover_share = float(self.settings.value("cover_share", 1.0))
+        self.build()
+        self.apply_scale(1.0, force=True)
+        self.base_height = self.measure_base_height()
+        self.setMinimumSize(BASE_WIDTH, self.base_height)
+        self.restore_geometry()
+        media.state.connect(self.on_state)
+        media.cover.connect(self.on_cover_image)
+        if hasattr(media, "cover_note"):
+            media.cover_note.connect(self.on_cover_note)
+        media.failed.connect(lambda text: self.title.set_full_text(text))
+        self.volume_timer = QTimer(self, interval=700, timeout=self.sync_volume)
+        self.volume_timer.start()
+        self.device_timer = QTimer(self, interval=3000, timeout=self.volume_ctl.follow_default)
+        self.device_timer.start()
+        self.meter_timer = QTimer(self, interval=40, timeout=self.update_meter)
+        self.meter_timer.start()
+        self.effects_timer = QTimer(self, singleShot=True, interval=150, timeout=self.save_effects)
+        self.refresh_effects()
+        self.eq_check_timer = QTimer(self, interval=4000, timeout=self.refresh_effects)
+        self.eq_check_timer.start()
+        if self.effects.available():
+            self.effects.apply()
+
+    # ---- building ----------------------------------------------------------
+    def build(self):
+        self.card = QVBoxLayout(self)
+        self.top = QHBoxLayout()
+        self.card.addLayout(self.top, 1)
+        self.cover = Cover(self)
+        self.top.addWidget(self.cover, 0, Qt.AlignVCenter)
+
+        self.info_box = QVBoxLayout()
+        self.info_box.setSpacing(2)
+        self.info_box.addStretch(1)
+        self.cover_status = TextLabel("small", 2)  # above the song: where the cover came from
+        self.info_box.addWidget(self.cover_status)
+        self.title = TextLabel("title", 3)
+        self.title.set_full_text("Nothing playing")
+        self.artist = TextLabel("artist", 2)
+        self.album = TextLabel("album", 2)
+        self.album.hide()
+        for widget in (self.title, self.artist, self.album):
+            self.info_box.addWidget(widget)
+        self.controls = QHBoxLayout()
+        self.prev_button = button("media", GLYPH["prev"], "Previous", lambda: self.media.command("prev"))
+        self.play_button = button("primary", GLYPH["play"], "Play / pause", lambda: self.media.command("toggle"))
+        self.next_button = button("media", GLYPH["next"], "Next", lambda: self.media.command("next"))
+        for widget in (self.prev_button, self.play_button, self.next_button):
+            self.controls.addWidget(widget)
+        self.controls.addStretch(1)
+        self.info_box.addLayout(self.controls)
+        self.info_box.addStretch(1)
+        self.info_holder = QWidget()
+        self.info_holder.setMouseTracking(True)
+        self.info_holder.setLayout(self.info_box)
+        self.top.addWidget(self.info_holder, 1)
+
+        self.window_buttons = QWidget()
+        self.window_buttons.setMouseTracking(True)
+        row = QHBoxLayout(self.window_buttons)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        self.min_button = button("window", GLYPH["min"], "Minimise", self.showMinimized)
+        self.max_button = button("window", GLYPH["max"], "Maximise", self.toggle_maximize)
+        self.close_button = button("window", GLYPH["close"], "Close", self.hide)
+        for widget in (self.min_button, self.max_button, self.close_button):
+            row.addWidget(widget)
+        self.top.addWidget(self.window_buttons, 0, Qt.AlignTop)
+
+        self.progress_row = QWidget()
+        progress = QHBoxLayout(self.progress_row)
+        progress.setContentsMargins(0, 0, 0, 0)
+        self.elapsed = label("small")
+        self.elapsed.setText("0:00")
+        self.seek = JumpSlider(Qt.Horizontal)
+        self.seek.setObjectName("seek")
+        self.total = label("small")
+        self.total.setText("0:00")
+        progress.addWidget(self.elapsed)
+        progress.addWidget(self.seek, 1)
+        progress.addWidget(self.total)
+        self.progress_row.hide()
+
+        # Volume, bass, treble and loudness share one grid, so the names, sliders
+        # and numbers line up in three neat columns.
+        self.mixer = QWidget()
+        self.mixer_grid = grid = QGridLayout(self.mixer)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setColumnStretch(1, 1)
+        self.volume_icon = label("icon")
+        self.volume_icon.setText(GLYPH["volume"])
+        self.volume = JumpSlider(Qt.Horizontal)
+        self.volume.setObjectName("volume")
+        self.volume.setRange(0, 100)
+        self.volume_label = label("small")
+        self.volume_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.meter = LevelMeter(self)  # thin live-level strip right under the volume slider
+        volume_stack = QWidget()
+        volume_stack.setMouseTracking(True)
+        stack = QVBoxLayout(volume_stack)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(0)
+        stack.addWidget(self.volume)
+        stack.addWidget(self.meter)
+        self.volume_widgets = (self.volume_icon, volume_stack, self.volume_label)
+        if self.volume_ctl.peak() is None:
+            self.meter.hide()
+
+        self.bass_label, self.bass, self.bass_value = self.tone_slider("Bass", self.effects.bass)
+        self.treble_label, self.treble, self.treble_value = self.tone_slider("Treble", self.effects.treble)
+        self.loud_label, self.loudness, self.loud_value = self.tone_slider(
+            "Loudness", self.effects.loudness, -12,
+            "Up: fuller sound, lifts the deep bass and top treble. Down: lighter, softens them")
+        self.tone_widgets = (self.bass_label, self.bass, self.bass_value, self.treble_label, self.treble,
+                             self.treble_value, self.loud_label, self.loudness, self.loud_value)
+        for row, widgets in enumerate([self.volume_widgets, self.tone_widgets[0:3], self.tone_widgets[3:6],
+                                       self.tone_widgets[6:9]]):
+            for column, widget in enumerate(widgets):
+                grid.addWidget(widget, row, column, Qt.AlignVCenter)
+        self.eq_notice = button("chip", "Get Equalizer APO for bass, treble && surround",
+                                "Windows has no equaliser of its own. Equalizer APO is free: install it, tick "
+                                "your headset in its Device Selector, restart the PC, and these controls appear.",
+                                lambda: QDesktopServices.openUrl(QUrl(EQ_URL)))
+        grid.addWidget(self.eq_notice, 4, 0, 1, 3, Qt.AlignLeft)
+        if self.volume_ctl.get() is None:
+            for widget in self.volume_widgets:
+                widget.hide()
+
+        self.chips_row = QWidget()
+        chips = QHBoxLayout(self.chips_row)
+        chips.setContentsMargins(0, 0, 0, 0)
+        self.shuffle = button("chip", "Shuffle", "Play songs in random order",
+                              lambda: self.media.command("shuffle", self.shuffle.isChecked()), checkable=True)
+        self.repeat = button("chip", "Repeat", "Repeat the playlist or album",
+                             lambda: self.media.command("repeat", self.repeat.isChecked()), checkable=True)
+        self.awake = button("chip", "Keep awake", "Plays a %d Hz tone, too low to hear, so your headset "
+                            "doesn't switch itself off during silence" % TONE_HZ, self.on_keep_awake, checkable=True)
+        self.awake.setChecked(flag(self.settings, "keep_awake"))
+        for chip in (self.shuffle, self.repeat, self.awake):
+            chips.addWidget(chip)
+        chips.addStretch(1)
+        self.on_keep_awake()
+
+        # Sound panel: headphone surround mode, tone style, volume leveler.
+        self.sound_row = QWidget()
+        sound = QHBoxLayout(self.sound_row)
+        sound.setContentsMargins(0, 0, 0, 0)
+        self.mode_chip = button("chip", "", "", lambda: self.pick_from(self.mode_chip, MODE_LABELS, MODE_TIPS,
+                                                                       self.effects.mode, self.set_mode),
+                                checkable=True)
+        self.style_chip = button("chip", "", "", lambda: self.pick_from(self.style_chip, STYLE_LABELS, STYLE_TIPS,
+                                                                        self.effects.style, self.set_style))
+        self.leveler_chip = button("chip", "Leveler", "Evens out the volume: quiet parts come up closer to loud "
+                                   "ones (up to %d dB), loud parts stay under your ceiling" % -LEVELER_DB,
+                                   self.on_leveler, checkable=True)
+        self.leveler_chip.setChecked(self.effects.leveler)
+        for chip in (self.mode_chip, self.style_chip, self.leveler_chip):
+            sound.addWidget(chip)
+        sound.addStretch(1)
+        self.update_sound_chips()
+
+        self.rows = (self.progress_row, self.mixer, self.sound_row, self.chips_row)
+        for row_widget in self.rows:
+            row_widget.setMouseTracking(True)
+            self.card.addWidget(row_widget)
+
+        for slider in (self.seek, self.volume):
+            slider.setFocusPolicy(Qt.NoFocus)
+            slider.setCursor(Qt.PointingHandCursor)
+        self.seek.sliderReleased.connect(self.on_seek)
+        self.seek.sliderMoved.connect(lambda v: self.elapsed.setText(clock(v)))
+        self.volume.valueChanged.connect(self.on_volume_changed)
+
+    def tone_slider(self, name, value, lowest=-12, tip=""):
+        name_label = label("small")
+        name_label.setText(name)
+        slider = ToneSlider(self)
+        slider.setRange(lowest, 12)
+        slider.setValue(value)
+        slider.setFocusPolicy(Qt.NoFocus)
+        slider.setCursor(Qt.PointingHandCursor)
+        slider.setToolTip((tip + ". " if tip else "") + name + " in dB (double-click the label to reset)")
+        value_label = label("small")
+        value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        value_label.setText("%+d" % value)
+        name_label.mouseDoubleClickEvent = lambda _event: slider.setValue(0)
+        slider.valueChanged.connect(lambda v: (value_label.setText("%+d" % v), self.effects_timer.start()))
+        return name_label, slider, value_label
+
+    def measure_base_height(self):
+        """Card height at normal size, leaving room for a 3-line title and 2-line artist."""
+        for widget in (self.title, self.artist) + self.rows:
+            widget.ensurePolished()
+        info = (3 * self.title.fontMetrics().lineSpacing() + 2 * self.artist.fontMetrics().lineSpacing()
+                + 4 + 2 * self.info_box.spacing() + self.px(42) + self.controls.spacing())
+        top = max(self.cover.height(), info)
+        rows = sum(w.sizeHint().height() for w in self.rows)
+        return top + rows + len(self.rows) * self.card.spacing() + 2 * self.px(16) + 4
+
+    # ---- size and style ----------------------------------------------------
+    def px(self, value):
+        return max(1, round(value * self.scale))
+
+    def apply_scale(self, scale, force=False):
+        if scale == self.scale and not force:
+            return
+        self.scale = scale
+        px = self.px
+        pad = px(16)
+        self.card.setContentsMargins(pad, pad + (px(6) if self.side else 0), pad, pad)
+        self.card.setSpacing(px(12))
+        self.top.setSpacing(px(16))
+        self.controls.setSpacing(px(8))
+        self.progress_row.layout().setSpacing(px(10))
+        self.chips_row.layout().setSpacing(px(8))
+        self.sound_row.layout().setSpacing(px(8))
+        self.mixer_grid.setHorizontalSpacing(px(12))
+        self.mixer_grid.setVerticalSpacing(px(2))
+        self.mixer_grid.setColumnMinimumWidth(0, px(56))
+        self.mixer_grid.setColumnMinimumWidth(2, px(34))
+        self.meter.setFixedHeight(px(12))  # thin bar, but tall enough to grab the ceiling handle
+        primary = px(42)
+        self.play_button.setFixedSize(primary, primary)
+        for widget in (self.prev_button, self.next_button):
+            widget.setFixedSize(px(34), px(34))
+        for widget in (self.min_button, self.max_button, self.close_button):
+            widget.setFixedSize(px(24), px(22))
+        self.volume_label.setMinimumWidth(px(36))
+        self.restyle()
+
+    def restyle(self):
+        px, s = self.px, self.scale
+        r, g, b = self.accent
+        accent = "rgb(%d,%d,%d)" % tuple(round(255 * min(1, v)) for v in self.accent)
+        accent_hover = "rgb(%d,%d,%d)" % tuple(round(255 * min(1, v * 1.12)) for v in self.accent)
+        on_accent = "#15151a" if 0.299 * r + 0.587 * g + 0.114 * b > 0.55 else "#ffffff"
+        title, artist = (19 * s, 13 * s) if self.side else (12 * s, 10.5 * s)
+        small = 9 * min(s, 2.5)
+        trough, bar = px(4), px(3)
+        knob, seek_knob = px(13), px(11)
+        knob += (knob - trough) % 2  # even difference keeps the knob perfectly round
+        seek_knob += (seek_knob - bar) % 2
+        self.setStyleSheet(f"""
+            QLabel {{ color: white; background: transparent; font-family: "Segoe UI"; }}
+            QLabel#title {{ font-size: {title:.1f}pt; font-weight: 600; }}
+            QLabel#artist {{ font-size: {artist:.1f}pt; color: rgba(255,255,255,184); }}
+            QLabel#album {{ font-size: {9.5 * s:.1f}pt; color: rgba(255,255,255,140); }}
+            QLabel#small {{ font-size: {small:.1f}pt; color: rgba(255,255,255,158); }}
+            QLabel#icon {{ font-family: "{ICON_FONT}"; font-size: {px(15)}px; color: rgba(255,255,255,205); }}
+            QPushButton {{ font-family: "{ICON_FONT}"; border: none; color: white; background: transparent; }}
+            QPushButton[role="media"] {{ font-size: {px(15)}px; border-radius: {px(17)}px; }}
+            QPushButton[role="media"]:hover {{ background: rgba(255,255,255,36); }}
+            QPushButton[role="media"]:pressed {{ background: rgba(255,255,255,61); }}
+            QPushButton[role="media"]:disabled {{ color: rgba(255,255,255,90); }}
+            QPushButton[role="primary"] {{ font-size: {px(17)}px; background: white; color: #15151a;
+                                          border-radius: {px(42) // 2}px; }}
+            QPushButton[role="primary"]:hover {{ background: rgba(255,255,255,220); }}
+            QPushButton[role="primary"]:pressed {{ background: rgba(255,255,255,180); }}
+            QPushButton[role="window"] {{ font-size: {px(10)}px; color: rgba(255,255,255,115); border-radius: 4px; }}
+            QPushButton[role="window"]:hover {{ color: white; background: rgba(255,255,255,41); }}
+            QPushButton[role="chip"] {{ font-family: "Segoe UI"; font-size: {small:.1f}pt;
+                background: rgba(255,255,255,28); color: rgba(255,255,255,210);
+                border-radius: {px(13)}px; padding: {px(5)}px {px(12)}px; }}
+            QPushButton[role="chip"]:hover {{ background: rgba(255,255,255,48); }}
+            QPushButton[role="chip"]:checked {{ background: {accent}; color: {on_accent}; }}
+            QPushButton[role="chip"]:checked:hover {{ background: {accent_hover}; }}
+            QPushButton[role="chip"]:disabled {{ background: rgba(255,255,255,14); color: rgba(255,255,255,90); }}
+            QSlider {{ background: transparent; min-height: {knob + 4}px; }}
+            QSlider::groove:horizontal {{ height: {trough}px; background: rgba(255,255,255,51);
+                                          border-radius: {max(1, trough // 2)}px; }}
+            QSlider::sub-page:horizontal {{ background: {accent}; border-radius: {max(1, trough // 2)}px; }}
+            QSlider::add-page:horizontal {{ background: transparent; }}
+            QSlider::handle:horizontal {{ background: white; width: {knob}px; height: {knob}px;
+                margin: -{(knob - trough) // 2}px 0; border-radius: {knob // 2}px; }}
+            QSlider#tone::sub-page:horizontal {{ background: transparent; }}
+            QSlider#tone::groove:horizontal {{ background: rgba(255,255,255,38); }}
+            QSlider#seek::groove:horizontal {{ height: {bar}px; border-radius: {max(1, bar // 2)}px; }}
+            QSlider#seek::sub-page:horizontal {{ background: rgba(255,255,255,235);
+                                                border-radius: {max(1, bar // 2)}px; }}
+            QSlider#seek::handle:horizontal {{ width: {seek_knob}px; height: {seek_knob}px;
+                margin: -{(seek_knob - bar) // 2}px 0; border-radius: {seek_knob // 2}px; }}
+        """)
+
+    def rows_height(self):
+        shown = [w for w in self.rows if w.isVisible()]
+        return sum(w.sizeHint().height() for w in shown) + self.card.spacing() * len(shown)
+
+    def cover_room(self):
+        pad = self.px(16)
+        if self.side:
+            room = min(self.height() - 2 * pad - self.window_buttons.sizeHint().height() - self.px(6),
+                       int(self.width() * 0.62))
+        else:
+            # Leave the title, the buttons under it and the corner buttons their room,
+            # so the cover never ends up underneath the text.
+            beside = 2 * self.top.spacing() + self.window_buttons.sizeHint().width() + self.px(140)
+            room = min(self.height() - 2 * pad - self.rows_height(), int(self.width() * 0.5),
+                       self.width() - 2 * pad - beside)
+        return max(self.px(ART_SIZE), int((room - 4) / 1.07))  # leave the shadow margin free
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        scale = max(1.0, min(self.width() / BASE_WIDTH, self.height() / self.base_height, MAX_TEXT_SCALE))
+        scale = math.floor(scale * 20) / 20
+        if scale != self.scale:
+            self.apply_scale(scale)
+        QTimer.singleShot(0, self.fit_cover)
+
+    def fit_cover(self):
+        if self.cover_drag:
+            return
+        room = self.cover_room()
+        size = max(self.px(ART_SIZE), int(room * self.cover_share)) if self.side else room
+        if abs(size - self.cover.size_px) > 2:
+            self.cover.set_cover_size(size)
+        if self.side:
+            free = self.width() - self.cover.width() - self.top.spacing() - 2 * self.px(16) - 4
+            self.info_holder.setFixedWidth(max(self.px(220), min(self.px(340), free)))
+
+    def set_side_layout(self, side):
+        """Maximised: timeline, volume and buttons go beside the cover so it can use the full height."""
+        if side == self.side:
+            return
+        self.side = side
+        rows = self.rows
+        for row_widget in rows:
+            row_widget.setParent(None)
+        self.window_buttons.setParent(None)
+        if side:
+            self.info_box.removeItem(self.info_box.itemAt(self.info_box.count() - 1))  # bottom stretch
+            for row_widget in rows:
+                self.info_box.addWidget(row_widget)
+            self.info_box.addStretch(1)
+            self.card.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)
+            self.top.insertStretch(0, 1)
+            self.top.addStretch(1)
+            self.top.setStretchFactor(self.info_holder, 0)
+        else:
+            self.top.removeItem(self.top.itemAt(self.top.count() - 1))
+            self.top.removeItem(self.top.itemAt(0))
+            self.top.addWidget(self.window_buttons, 0, Qt.AlignTop)
+            self.top.setStretchFactor(self.info_holder, 1)
+            self.info_holder.setMinimumWidth(0)
+            self.info_holder.setMaximumWidth(16777215)
+            for row_widget in rows:
+                self.card.addWidget(row_widget)
+        for row_widget in rows:
+            row_widget.show()
+        self.progress_row.setVisible(self.info.get("length", 0) > 0)
+        self.refresh_effects(force=True)
+        self.window_buttons.show()
+        self.update_album()
+        self.apply_scale(self.scale, force=True)
+        QTimer.singleShot(0, self.fit_cover)
+
+    # ---- painting ------------------------------------------------------------
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = 0 if self.isMaximized() else self.px(16)
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(path)
+        # Solid when maximised, so the desktop doesn't show through; see-through as a small card.
+        painter.fillRect(self.rect(), QColor(18, 18, 23, 255 if self.isMaximized() else 107))
+        if self.backdrop is not None:
+            painter.setOpacity(0.5)
+            fit = max(self.width() / self.backdrop.width(), self.height() / self.backdrop.height())
+            w, h = self.backdrop.width() * fit, self.backdrop.height() * fit
+            painter.drawImage(QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h), self.backdrop)
+            painter.setOpacity(1.0)
+        shade = QLinearGradient(0, 0, 0, self.height())
+        shade.setColorAt(0, QColor(13, 13, 18, 26))
+        shade.setColorAt(1, QColor(13, 13, 18, 97))
+        painter.fillRect(self.rect(), shade)
+        painter.setClipping(False)
+        painter.setPen(QColor(255, 255, 255, 36))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+
+    # ---- window behaviour ----------------------------------------------------
+    def edges_at(self, pos):
+        if self.isMaximized():
+            return Qt.Edges()
+        edges = Qt.Edges()
+        if pos.x() < EDGE:
+            edges |= Qt.LeftEdge
+        elif pos.x() >= self.width() - EDGE:
+            edges |= Qt.RightEdge
+        if pos.y() < EDGE:
+            edges |= Qt.TopEdge
+        elif pos.y() >= self.height() - EDGE:
+            edges |= Qt.BottomEdge
+        return edges
+
+    def on_cover(self, pos):
+        rect = self.cover.cover_rect().translated(self.cover.mapTo(self, QPoint(0, 0)))
+        return rect.contains(pos)
+
+    def cursor_for(self, edges):
+        if edges in (Qt.LeftEdge | Qt.TopEdge, Qt.RightEdge | Qt.BottomEdge):
+            return Qt.SizeFDiagCursor
+        if edges in (Qt.RightEdge | Qt.TopEdge, Qt.LeftEdge | Qt.BottomEdge):
+            return Qt.SizeBDiagCursor
+        if edges in (Qt.LeftEdge, Qt.RightEdge):
+            return Qt.SizeHorCursor
+        if edges in (Qt.TopEdge, Qt.BottomEdge):
+            return Qt.SizeVerCursor
+        return None
+
+    def mouseMoveEvent(self, event):
+        pos = event.position().toPoint()
+        if self.cover_drag:
+            start, start_size, room = self.cover_drag
+            delta = event.globalPosition().toPoint() - start
+            size = int(max(self.px(ART_SIZE), min(room, start_size + max(delta.x(), delta.y()))))
+            self.cover_share = size / room
+            self.cover.set_cover_size(size)
+            return
+        cursor = self.cursor_for(self.edges_at(pos))
+        if cursor is None and self.on_cover(pos):
+            cursor = Qt.SizeFDiagCursor
+        if cursor is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(cursor)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position().toPoint()
+        handle = self.windowHandle()
+        if self.isMaximized() and self.on_cover(pos):
+            self.cover_drag = (event.globalPosition().toPoint(), self.cover.size_px, self.cover_room())
+            return
+        edges = self.edges_at(pos)
+        if not edges and self.on_cover(pos):
+            edges = Qt.RightEdge | Qt.BottomEdge  # dragging the cover grows the card, and the cover with it
+        if edges:
+            handle.startSystemResize(edges)
+        elif not self.isMaximized():
+            handle.startSystemMove()
+
+    def mouseReleaseEvent(self, event):
+        if self.cover_drag and event.button() == Qt.LeftButton:
+            self.cover_drag = None
+            self.settings.setValue("cover_share", self.cover_share)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and not self.on_cover(event.position().toPoint()):
+            self.toggle_maximize()
+
+    def toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def set_topmost(self, on):
+        if sys.platform == "win32":
+            import ctypes
+            flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            ctypes.windll.user32.SetWindowPos(int(self.winId()), -1 if on else -2, 0, 0, 0, 0, flags)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange:
+            maximized = self.isMaximized()
+            self.max_button.setText(GLYPH["restore" if maximized else "max"])
+            self.max_button.setToolTip("Restore" if maximized else "Maximise")
+            self.set_side_layout(maximized)
+            self.set_topmost(not maximized)
+            self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.set_topmost(not self.isMaximized())
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.save_geometry()
+
+    def save_geometry(self):
+        if self.isVisible() and not (self.isMaximized() or self.isMinimized()):
+            g = self.geometry()
+            self.settings.setValue("geometry", [g.x(), g.y(), g.width(), g.height()])
+
+    def restore_geometry(self):
+        saved = self.settings.value("geometry")
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        x, y, w, h = screen.x() + MARGIN, screen.y() + MARGIN, BASE_WIDTH, self.base_height
+        try:
+            sx, sy, sw, sh = (int(v) for v in saved)
+            if any(s.availableGeometry().intersects(QRect(sx, sy, max(sw, 80), max(sh, 80)))
+                   for s in QGuiApplication.screens()):
+                x, y, w, h = sx, sy, max(w, sw), max(h, sh)
+        except (TypeError, ValueError):
+            pass
+        self.setGeometry(x, y, w, h)
+
+    def present(self):
+        self.refresh_effects()
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+
+    def toggle_visible(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.present()
+
+    def hideEvent(self, event):
+        self.save_geometry()
+        super().hideEvent(event)
+
+    # ---- media state -----------------------------------------------------------
+    def on_state(self, info):
+        self.info = info
+        title = info.get("title")
+        self.title.set_full_text(title or "Nothing playing")
+        self.artist.set_full_text(info.get("artist", ""))
+        self.artist.setVisible(bool(info.get("artist")))
+        self.update_album()
+        playing = info.get("playing", False)
+        self.play_button.setText(GLYPH["pause" if playing else "play"])
+        self.prev_button.setEnabled(info.get("can_prev", True))
+        self.next_button.setEnabled(info.get("can_next", True))
+        length = info.get("length", 0)
+        self.progress_row.setVisible(length > 0)
+        self.seek.setEnabled(bool(info.get("can_seek")))
+        if length > 0 and not self.seek.isSliderDown() and _now() > self.seek_guard_until:
+            self.seek.blockSignals(True)
+            self.seek.setRange(0, int(length))
+            self.seek.setValue(int(info.get("position", 0)))
+            self.seek.blockSignals(False)
+            self.elapsed.setText(clock(info.get("position", 0)))
+            self.total.setText(clock(length))
+        for chip, key in ((self.shuffle, "shuffle"), (self.repeat, "repeat")):
+            chip.setVisible(info.get(key) is not None)
+            chip.blockSignals(True)
+            chip.setChecked(bool(info.get(key)))
+            chip.blockSignals(False)
+        if tray:
+            tray.setToolTip((title + " — " + info.get("artist", "")) if title else APP_NAME)
+        key = (title, info.get("artist"), playing)
+        if title and key != self.last_key and not self.first_state and not self.isMinimized():
+            self.present()
+        if title:
+            self.first_state = False
+        self.last_key = key
+
+    def update_album(self):
+        album = self.info.get("album", "")
+        self.album.set_full_text(album)
+        self.album.setVisible(self.side and bool(album) and album != self.info.get("title"))
+
+    def on_seek(self):
+        self.seek_guard_until = _now() + 1.5
+        self.media.command("seek", float(self.seek.value()))
+
+    def on_cover_note(self, text):
+        picture = self.cover.pixmap
+        if picture is None:
+            self.cover_status.set_full_text("")
+        else:
+            self.cover_status.set_full_text("%s  |  %d px" % (text, min(picture.width(), picture.height())))
+
+    def on_cover_image(self, data):
+        image = QImage.fromData(data) if data else QImage()
+        image = trim_spotify(image, self.info.get("app"))
+        if image.isNull():
+            self.cover.pixmap, self.backdrop, self.accent = None, None, DEFAULT_ACCENT
+        else:
+            self.cover.pixmap = QPixmap.fromImage(image)
+            # Shrinking to a few pixels and enlarging again gives a smooth blur.
+            self.backdrop = image.scaled(5, 5, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(
+                120, 120, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            self.accent = pick_accent(image)
+        self.restyle()
+        self.cover.update()
+        self.update()
+
+    # ---- volume --------------------------------------------------------------
+    def sync_volume(self):
+        if self.volume.isSliderDown():
+            return
+        value = self.volume_ctl.get()
+        if value is None:
+            return
+        percent, muted = value
+        self.syncing = True
+        self.volume.setValue(percent)
+        self.syncing = False
+        self.show_volume(percent, muted)
+
+    def show_volume(self, percent, muted=False):
+        self.volume_label.setText(f"{percent}%")
+        self.volume_icon.setText(GLYPH["mute" if muted or percent == 0 else "volume"])
+
+    def on_volume_changed(self, percent):
+        if not self.syncing:
+            self.volume_ctl.set(percent)
+            self.show_volume(percent)
+
+    def step_volume(self, change):
+        value = self.volume_ctl.get()
+        if value is not None:
+            self.volume_ctl.set(value[0] + change)
+            self.sync_volume()
+
+    def on_media_key(self):
+        """A volume or skip key was pressed: this card takes the place of Windows' popup."""
+        if not self.isMinimized():
+            self.present()
+        QTimer.singleShot(150, self.sync_volume)  # once Windows has changed the volume
+
+    def update_meter(self):
+        if self.meter.isVisible() and self.isVisible() and not self.isMinimized():
+            self.meter.set_peak(self.volume_ctl.peak())
+
+    # ---- sound extras ----------------------------------------------------------
+    def refresh_effects(self, force=False):
+        """Bass / treble / loudness / surround only work once Equalizer APO is installed;
+        checked every few seconds, so they switch on by themselves after installing it."""
+        available = self.effects.available()
+        if available == getattr(self, "effects_available", None) and not force:
+            return
+        newly = available and getattr(self, "effects_available", None) is False
+        self.effects_available = available
+        for widget in self.tone_widgets:
+            widget.setVisible(available)
+        self.eq_notice.setVisible(not available)
+        self.sound_row.setVisible(available)
+        self.update_sound_chips()
+        if newly:
+            self.save_effects()
+
+    def save_effects(self):
+        self.effects.bass, self.effects.treble = self.bass.value(), self.treble.value()
+        self.effects.loudness = self.loudness.value()
+        if not self.effects.apply() and self.effects.error and tray:
+            tray.showMessage(APP_NAME, self.effects.error, QSystemTrayIcon.Warning)
+
+    def pick_from(self, chip, labels, tips, current, choose):
+        """A small drop-down menu under a chip, one tick for the current choice."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.setStyleSheet(
+            "QMenu { background: rgb(32,32,38); color: white; border: 1px solid rgba(255,255,255,40);"
+            " border-radius: 8px; padding: 4px; font-family: 'Segoe UI'; font-size: %dpt; }"
+            "QMenu::item { padding: %dpx %dpx; border-radius: 5px; }"
+            "QMenu::item:selected { background: rgba(255,255,255,30); }"
+            % (round(9 * min(self.scale, 2.5)), self.px(6), self.px(18)))
+        for key, text in labels:
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(key == current)
+            action.setToolTip(tips[key])
+            action.triggered.connect(lambda _checked=False, k=key: choose(k))
+        menu.exec(chip.mapToGlobal(QPoint(0, chip.height() + self.px(4))))
+        self.update_sound_chips()  # (a chip that is a toggle flips when clicked; put it right)
+
+    def update_sound_chips(self):
+        mode, style = self.effects.mode, self.effects.style
+        self.mode_chip.setText(("Surround: %s" % dict(MODE_LABELS)[mode] if mode != "off" else "Surround off")
+                               + "  ▾")
+        self.mode_chip.setChecked(mode != "off")
+        self.mode_chip.setToolTip("Headphone surround mode. " + MODE_TIPS[mode])
+        self.style_chip.setText("Tone: %s  ▾" % dict(STYLE_LABELS)[style])
+        self.style_chip.setEnabled(mode != "off")
+        self.style_chip.setToolTip(("Tone style while surround is on. " + STYLE_TIPS[style]) if mode != "off"
+                                   else "Tone styles work while surround is on")
+        self.leveler_chip.setChecked(self.effects.leveler)
+        ready = self.effects.limiter_ready()
+        self.leveler_chip.setEnabled(ready)
+        if not ready:
+            self.leveler_chip.setToolTip("Needs the LoudMax limiter in Equalizer APO's VSTPlugins folder")
+
+    def set_mode(self, mode):
+        self.effects.mode = mode
+        self.update_sound_chips()
+        self.save_effects()
+
+    def set_style(self, style):
+        self.effects.style = style
+        self.update_sound_chips()
+        self.save_effects()
+
+    def on_leveler(self):
+        self.effects.leveler = self.leveler_chip.isChecked()
+        self.save_effects()
+
+    def set_ceiling(self, db):
+        """Drag handle on the level bar: the loudest the limiter lets the sound get."""
+        if db != self.effects.ceiling:
+            self.effects.ceiling = db
+            self.meter.refresh_tip()
+            self.meter.update()
+            self.effects_timer.start()
+
+    def on_keep_awake(self):
+        on = self.awake.isChecked()
+        self.settings.setValue("keep_awake", on)
+        self.keep_awake_tone.set_on(on)
+
+    def on_headset_clicks(self, count):
+        """1 press: play/pause, 2: next, 3: previous, 4: volume up, 5: volume down."""
+        if count == 1:
+            self.media.command("toggle")
+        elif count == 2:
+            self.media.command("next")
+        elif count == 3:
+            self.media.command("prev")
+        elif count == 4:
+            self.step_volume(VOLUME_STEP)
+        else:
+            self.step_volume(-VOLUME_STEP)
+
+
+def _now():
+    import time
+    return time.monotonic()
+
+
+def pick_accent(image):
+    """A bright, colourful tone taken from the cover, for sliders and buttons."""
+    small = image.scaled(16, 16, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    scored = []
+    for y in range(small.height()):
+        for x in range(small.width()):
+            c = small.pixelColor(x, y)
+            rgb = (c.redF(), c.greenF(), c.blueF())
+            _h, sat, val = colorsys.rgb_to_hsv(*rgb)
+            scored.append((sat * val * (1 if val > 0.3 else 0.3), rgb))
+    scored.sort(reverse=True)
+    top = scored[:10]
+    if not top or top[0][0] < 0.12:
+        return DEFAULT_ACCENT if not top or top[0][0] < 0.04 else (0.92, 0.92, 0.95)
+    hue, sat, _val = colorsys.rgb_to_hsv(*(sum(c[1][k] for c in top) / len(top) for k in range(3)))
+    return colorsys.hsv_to_rgb(hue, min(0.70, max(0.45, sat)), 0.95)
+
+
+def tray_icon():
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.TextAntialiasing)
+    font = QFont(ICON_FONT)
+    font.setPixelSize(48)
+    painter.setFont(font)
+    painter.setPen(QColor("white"))
+    painter.drawText(pixmap.rect(), Qt.AlignCenter, GLYPH["headphones"])
+    painter.end()
+    return QIcon(pixmap)
+
+
+tray = None
+
+
+def main():
+    global tray, match_limit
+    if sys.platform == "win32":
+        try:  # own taskbar icon/group instead of Python's
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NowPlayingFlyout")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+
+    # One copy at a time: starting it again just shows the card ("--quit" closes it).
+    server_name = "NowPlayingFlyout-" + os.environ.get("USERNAME", os.environ.get("USER", "user"))
+    socket = QLocalSocket()
+    socket.connectToServer(server_name)
+    if socket.waitForConnected(3000):
+        socket.write(b"quit" if "--quit" in sys.argv else b"show")
+        socket.flush()
+        socket.waitForBytesWritten(2000)
+        socket.disconnectFromServer()
+        return 0
+    if "--quit" in sys.argv:
+        return 0  # nothing running
+    if socket.error() not in (QLocalSocket.LocalSocketError.ServerNotFoundError,
+                              QLocalSocket.LocalSocketError.ConnectionRefusedError):
+        # A copy is running but didn't answer in time: never start a second one.
+        log("another copy is running but busy (%s); not starting a second one" % socket.errorString())
+        return 0
+    QLocalServer.removeServer(server_name)  # clears what a crashed copy may have left behind
+    server = QLocalServer()
+    server.listen(server_name)
+    log("started, process", os.getpid())
+
+    media = DemoMedia() if DEMO else Media()
+    settings = QSettings("NowPlayingFlyout", "Flyout")
+    keep_awake = KeepAwake()
+    flyout = Flyout(media, AudioWatcher(), settings, Effects(settings), keep_awake)
+    media.hd_covers = flag(settings, "hd_covers", True) and not DEMO
+    match_limit = int(settings.value("match_limit", match_limit))
+    headset = HeadsetButton(flag(settings, "headset_clicks", True))
+    headset.clicks.connect(flyout.on_headset_clicks)
+    windows_flyout = WindowsFlyout(flag(settings, "hide_windows_flyout", True))
+    headset.other_key.connect(lambda: flyout.on_media_key() if windows_flyout.enabled else None)
+    icon = tray_icon()
+    flyout.setWindowIcon(icon)
+    app.setWindowIcon(icon)
+
+    def on_connection():
+        client = server.nextPendingConnection()
+
+        def on_message():
+            if b"quit" in bytes(client.readAll()):
+                log("asked to quit (update or uninstall)")
+                app.quit()
+            else:
+                flyout.present()
+        client.readyRead.connect(on_message)
+    server.newConnection.connect(on_connection)
+
+    def on_quit():
+        media.stopping = True
+        keep_awake.set_on(False)
+        windows_flyout.restore()
+        if tray:
+            tray.hide()  # take the icon away properly, so no ghost is left in the tray
+        server.close()
+    app.aboutToQuit.connect(on_quit)
+
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        tray = QSystemTrayIcon(icon)
+        tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        show_action = QAction("Show / hide now playing", menu)
+        show_action.triggered.connect(flyout.toggle_visible)
+        clicks_action = QAction("Headset button: 2 presses next, 3 previous, 4 / 5 volume", menu, checkable=True)
+        clicks_action.setChecked(headset.enabled)
+
+        def set_clicks(on):
+            headset.enabled = on
+            settings.setValue("headset_clicks", on)
+        clicks_action.toggled.connect(set_clicks)
+        covers_action = QAction("Sharp covers (looks up album art on Apple, Deezer, MusicBrainz and YouTube)", menu, checkable=True)
+        covers_action.setChecked(media.hd_covers)
+
+        def set_covers(on):
+            media.hd_covers = on
+            settings.setValue("hd_covers", on)
+        covers_action.toggled.connect(set_covers)
+        native_action = QAction("Use this card instead of Windows' own volume / media popup", menu, checkable=True)
+        native_action.setChecked(windows_flyout.enabled)
+
+        def set_native(on):
+            windows_flyout.set_enabled(on)
+            settings.setValue("hide_windows_flyout", on)
+        native_action.toggled.connect(set_native)
+        quit_action = QAction("Quit", menu)
+        quit_action.triggered.connect(app.quit)
+        menu.addAction(show_action)
+        menu.addAction(clicks_action)
+        menu.addAction(covers_action)
+        check_menu = menu.addMenu("Cover check strictness")
+        group = QActionGroup(check_menu)
+
+        def set_limit(limit):
+            global match_limit
+            match_limit = limit
+            settings.setValue("match_limit", limit)
+            if isinstance(media, Media):
+                media.hd_cache.clear()
+                media.art_key = None  # look the current song up again straight away
+        for name, limit in MATCH_LEVELS:
+            action = check_menu.addAction(name)
+            action.setCheckable(True)
+            action.setActionGroup(group)
+            action.setChecked(limit == match_limit)
+            action.triggered.connect(lambda _on, value=limit: set_limit(value))
+        menu.addAction(native_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda reason: flyout.toggle_visible()
+                               if reason == QSystemTrayIcon.Trigger else None)
+        tray.show()
+
+    if "--background" not in sys.argv:
+        flyout.present()
+    log("card ready after %.1f s" % (_now() - STARTED))
+
+    def beat():  # the freeze detector watches this (see watch_for_freezes)
+        global heartbeat
+        heartbeat = _now()
+    beat()
+    beat_timer = QTimer(app, interval=1000, timeout=beat)
+    beat_timer.start()
+    code = app.exec()
+    log("closed normally, exit code", code)
+    return code
+
+
+def record_problems():
+    """Write down why the app stops, should it ever do so unexpectedly: errors in
+    any thread, and low-level crashes (with what every thread was doing)."""
+    import faulthandler
+    global crash_file
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        crash_file = open(os.path.join(LOG_DIR, "crash.txt"), "a", encoding="utf-8")
+        faulthandler.enable(crash_file, all_threads=True)
+    except OSError:
+        pass
+    sys.excepthook = lambda kind, error, tb: log("error:", "".join(traceback.format_exception(kind, error, tb)))
+    threading.excepthook = lambda args: log("error in thread", args.thread.name, ":", "".join(
+        traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    threading.Thread(target=watch_for_freezes, name="freeze-watch", daemon=True).start()
+
+
+heartbeat = None  # last time the card's own thread checked in (see main)
+
+
+def watch_for_freezes():
+    """If the card stops responding for 10 s, write down what every part of the
+    app was doing at that moment (into crash.txt), so a freeze can be pinned down."""
+    import faulthandler
+    import time
+    frozen_since = None
+    while True:
+        time.sleep(2)
+        if heartbeat is None:
+            continue
+        stalled = _now() - heartbeat
+        if stalled > 10 and frozen_since is None:
+            frozen_since = heartbeat
+            log("the card stopped responding; what each part was doing is in crash.txt")
+            if crash_file:
+                crash_file.write("\n==== %s: card not responding for %d s ====\n"
+                                 % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), stalled))
+                crash_file.flush()
+                faulthandler.dump_traceback(crash_file, all_threads=True)
+                crash_file.flush()
+        elif stalled < 3 and frozen_since is not None:
+            log("the card is responding again (it was stuck for about %d s)" % (heartbeat - frozen_since))
+            frozen_since = None
+
+
+crash_file = None
+
+if __name__ == "__main__":
+    if "--quit" in sys.argv:
+        # Only here to tell the running copy to close: never let this helper hang
+        # (an installer or uninstaller waits for it).
+        threading.Timer(8, lambda: os._exit(0)).start()
+        try:
+            code = main()
+        except Exception:
+            code = 1
+        os._exit(code or 0)
+    record_problems()
+    try:
+        sys.exit(main())
+    except Exception:
+        log("crashed:", traceback.format_exc())
+        raise

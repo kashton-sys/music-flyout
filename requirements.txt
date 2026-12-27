@@ -1,0 +1,8 @@
+PySide6-Essentials>=6.6
+pycaw>=20240316
+winrt-runtime>=2.3.0,<3
+winrt-Windows.Foundation>=2.3.0,<3
+winrt-Windows.Foundation.Collections>=2.3.0,<3
+winrt-Windows.Media>=2.3.0,<3
+winrt-Windows.Media.Control>=2.3.0,<3
+winrt-Windows.Storage.Streams>=2.3.0,<3
