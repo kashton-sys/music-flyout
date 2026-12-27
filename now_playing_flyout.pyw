@@ -1454,7 +1454,10 @@ class Flyout(QWidget):
         self.cover_share = float(self.settings.value("cover_share", 1.0))
         self.build()
         self.apply_scale(1.0, force=True)
-        self.base_height = self.measure_base_height()
+        self.base_height = self.measure_base_height()  # with the volume bars, so they always have room
+        for widget in self.volume_widgets + (self.meter,):
+            widget.hide()
+        self.sync_volume()
         self.setMinimumSize(BASE_WIDTH, self.base_height)
         self.restore_geometry()
         media.state.connect(self.on_state)
@@ -1557,8 +1560,6 @@ class Flyout(QWidget):
         stack.addWidget(self.volume)
         stack.addWidget(self.meter)
         self.volume_widgets = (self.volume_icon, volume_stack, self.volume_label)
-        if self.volume_ctl.peak() is None:
-            self.meter.hide()
 
         self.bass_label, self.bass, self.bass_value = self.tone_slider("Bass", self.effects.bass)
         self.treble_label, self.treble, self.treble_value = self.tone_slider("Treble", self.effects.treble)
@@ -1576,9 +1577,6 @@ class Flyout(QWidget):
                                 "your headset in its Device Selector, restart the PC, and these controls appear.",
                                 lambda: QDesktopServices.openUrl(QUrl(EQ_URL)))
         grid.addWidget(self.eq_notice, 4, 0, 1, 3, Qt.AlignLeft)
-        if self.volume_ctl.get() is None:
-            for widget in self.volume_widgets:
-                widget.hide()
 
         self.chips_row = QWidget()
         chips = QHBoxLayout(self.chips_row)
@@ -2042,9 +2040,16 @@ class Flyout(QWidget):
     def sync_volume(self):
         if self.volume.isSliderDown():
             return
+        # On a busy PC Windows may take a while to report the volume, or a headset may
+        # connect later: each bar appears as soon as there is something to show.
+        if self.meter.isHidden() and self.volume_ctl.peak() is not None:
+            self.meter.show()
         value = self.volume_ctl.get()
         if value is None:
             return
+        if self.volume_icon.isHidden():
+            for widget in self.volume_widgets:
+                widget.show()
         percent, muted = value
         self.syncing = True
         self.volume.setValue(percent)
