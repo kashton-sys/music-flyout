@@ -77,6 +77,7 @@ LIMITER_CEILING_DB = -1.0      # default for the loudest the limiter lets the so
 CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level bar can go
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
+COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
 EQ_FILE = "nowplayingflyout.txt"
 EQ_URL = "https://sourceforge.net/projects/equalizerapo/"
 
@@ -120,6 +121,7 @@ class Media(QObject):
         self.loop = asyncio.new_event_loop()
         self.manager = None
         self.art_key = None
+        self.cover_task = None
         self.stopping = False  # set when the app closes, so this thread stops talking to the card
         self.hd_covers = True
         self.hd_cache = {}
@@ -167,14 +169,41 @@ class Media(QObject):
                 key = (info.get("title"), info.get("artist"), info.get("album"))
                 if info.get("title") and key != self.art_key:
                     self.art_key = key
-                    small = await self.read_cover()
-                    self.cover.emit(small)
-                    self.cover_note.emit("Searching for HD..." if self.hd_covers and key[1] else "Original")
-                    if self.hd_covers:
-                        self.loop.create_task(self.upgrade_cover(key, trim_spotify(QImage.fromData(small), info.get("app"))))
+                    if self.cover_task:
+                        self.cover_task.cancel()  # stop trying for the previous song
+                    self.cover_task = self.loop.create_task(self.load_cover(key, info.get("app")))
             except Exception:
                 log("poll error:", traceback.format_exc())
             await asyncio.sleep(0.5)
+
+    async def load_cover(self, key, app):
+        """Show the song's picture. Players often announce a song before its picture is
+        ready, so keep trying until it loads or another song starts."""
+        tries = 0
+        while self.art_key == key and not self.stopping:
+            tries += 1
+            problem = "no picture yet"
+            small, image = b"", QImage()
+            try:
+                small = await asyncio.wait_for(self.read_cover(key), 10)
+                image = QImage.fromData(small) if small else image
+            except Exception as error:
+                problem = "%s %s" % (type(error).__name__, error)
+            if self.art_key != key or self.stopping:
+                return
+            if not image.isNull():
+                if tries > 1:
+                    log("picture for", key[0], "loaded on try", tries)
+                self.cover.emit(small)
+                self.cover_note.emit("Searching for HD..." if self.hd_covers and key[1] else "Original")
+                if self.hd_covers:
+                    await self.upgrade_cover(key, trim_spotify(image, app))
+                return
+            if tries == 1:
+                log("picture for", key[0], "did not load, retrying:", problem)
+                self.cover.emit(b"")  # don't leave the previous song's picture up
+            # Quick at first, then every 10 seconds for as long as the song is on.
+            await asyncio.sleep(COVER_RETRY_SECONDS[min(tries, len(COVER_RETRY_SECONDS)) - 1])
 
     async def read(self):
         session = self.manager.get_current_session()
@@ -206,25 +235,33 @@ class Media(QObject):
             "app": session.source_app_user_model_id or "",
         }
 
-    async def read_cover(self):
+    async def read_cover(self, key):
+        """The player's own picture for song `key`, or b"" if it isn't there (yet)."""
         session = self.manager.get_current_session()
         if session is None:
             return b""
         props = await session.try_get_media_properties_async()
+        if (props.title or None, props.artist or "", props.album_title or "") != key:
+            return b""  # already another song: this would be the wrong picture
         if props.thumbnail is None:
             return b""
         from winrt.windows.storage.streams import Buffer, DataReader, InputStreamOptions
         stream = await props.thumbnail.open_read_async()
         size = int(stream.size)
-        buffer = Buffer(size)
-        await stream.read_async(buffer, size, InputStreamOptions.READ_AHEAD)
-        try:
-            return bytes(buffer)
-        except TypeError:
-            reader = DataReader.from_buffer(buffer)
-            data = bytearray(buffer.length)
-            reader.read_bytes(data)
-            return bytes(data)
+        picture = bytearray()
+        while len(picture) < size:  # it can arrive in several pieces
+            buffer = Buffer(size - len(picture))
+            await stream.read_async(buffer, size - len(picture), InputStreamOptions.READ_AHEAD)
+            try:
+                data = bytes(buffer)
+            except TypeError:
+                reader = DataReader.from_buffer(buffer)
+                data = bytearray(buffer.length)
+                reader.read_bytes(data)
+            if not data:
+                break
+            picture += data
+        return bytes(picture)
 
     def command(self, name, value=None):
         if self.manager:
