@@ -2334,6 +2334,11 @@ def main():
             action.triggered.connect(lambda _on, value=limit: set_limit(value))
         menu.addAction(native_action)
         menu.addSeparator()
+        # The date of this file, written the same way as in the Music Flyout Launcher.
+        built = datetime.datetime.fromtimestamp(os.path.getmtime(os.path.abspath(__file__)))
+        version_action = QAction("Version: %d %s" % (built.day, built.strftime("%b %Y, %H:%M")), menu)
+        version_action.setEnabled(False)
+        menu.addAction(version_action)
         menu.addAction(quit_action)
         tray.setContextMenu(menu)
         tray.activated.connect(lambda reason: flyout.toggle_visible()
