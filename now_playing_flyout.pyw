@@ -1270,9 +1270,6 @@ class Cover(QWidget):
         self.pixmap = None
         self.scaled_cache = (None, None)
         self.setMouseTracking(True)
-        self.reload_button = button("cover", "\ue72c", "Reload the picture. Lit up while it is still checking",
-                                    owner.reload_cover, checkable=True)
-        self.reload_button.setParent(self)
         self.set_cover_size(ART_SIZE)
 
     def scaled_pixmap(self, size):
@@ -1301,14 +1298,7 @@ class Cover(QWidget):
         self.size_px = int(size)
         total = self.size_px + 2 * self.margin()
         self.setFixedSize(total, total)
-        self.place_button()
         self.update()
-
-    def place_button(self):
-        """The reload button sits in the picture's bottom right corner."""
-        side, gap = self.owner.px(26), self.owner.px(6)
-        rect = self.cover_rect()
-        self.reload_button.setGeometry(rect.right() + 1 - side - gap, rect.bottom() + 1 - side - gap, side, side)
 
     def radius(self):
         return max(4, round(max(10 * self.owner.scale, self.size_px * 0.03)))
@@ -1572,7 +1562,7 @@ class Flyout(QWidget):
         media.cover.connect(self.on_cover_image)
         if hasattr(media, "cover_note"):
             media.cover_note.connect(self.on_cover_note)
-        media.cover_busy.connect(self.cover.reload_button.setChecked)
+        media.cover_busy.connect(self.reload_button.setChecked)
         media.failed.connect(lambda text: self.title.set_full_text(text))
         self.volume_timer = QTimer(self, interval=700, timeout=self.sync_volume)
         self.volume_timer.start()
@@ -1700,6 +1690,9 @@ class Flyout(QWidget):
         for chip in (self.shuffle, self.repeat, self.awake):
             chips.addWidget(chip)
         chips.addStretch(1)
+        self.reload_button = button("reload", "\ue72c", "Reload the picture. Lit up while it is still checking",
+                                    self.reload_cover, checkable=True)
+        chips.addWidget(self.reload_button)  # at the far right of the bottom row
         self.on_keep_awake()
 
         # Sound panel: headphone surround mode, tone style, volume leveler.
@@ -1787,7 +1780,7 @@ class Flyout(QWidget):
         for widget in (self.min_button, self.max_button, self.close_button):
             widget.setFixedSize(px(24), px(22))
         self.volume_label.setMinimumWidth(px(36))
-        self.cover.place_button()
+        self.reload_button.setFixedSize(px(26), px(26))
         self.restyle()
 
     def restyle(self):
@@ -1820,10 +1813,10 @@ class Flyout(QWidget):
             QPushButton[role="primary"]:pressed {{ background: rgba(255,255,255,180); }}
             QPushButton[role="window"] {{ font-size: {px(10)}px; color: rgba(255,255,255,115); border-radius: 4px; }}
             QPushButton[role="window"]:hover {{ color: white; background: rgba(255,255,255,41); }}
-            QPushButton[role="cover"] {{ font-size: {px(12)}px; background: rgba(0,0,0,120);
-                                        border-radius: {px(26) // 2}px; }}
-            QPushButton[role="cover"]:hover {{ background: rgba(0,0,0,190); }}
-            QPushButton[role="cover"]:checked {{ background: {accent}; color: {on_accent}; }}
+            QPushButton[role="reload"] {{ font-size: {px(12)}px; background: rgba(255,255,255,28);
+                                         border-radius: {px(26) // 2}px; }}
+            QPushButton[role="reload"]:hover {{ background: rgba(255,255,255,48); }}
+            QPushButton[role="reload"]:checked {{ background: {accent}; color: {on_accent}; }}
             QPushButton[role="chip"] {{ font-family: "Segoe UI"; font-size: {small:.1f}pt;
                 background: rgba(255,255,255,28); color: rgba(255,255,255,210);
                 border-radius: {px(13)}px; padding: {px(5)}px {px(12)}px; }}
@@ -2129,7 +2122,7 @@ class Flyout(QWidget):
         self.media.command("seek", float(self.seek.value()))
 
     def reload_cover(self):
-        self.cover.reload_button.setChecked(True)  # lit until the picture is done
+        self.reload_button.setChecked(True)  # lit until the picture is done
         self.media.reload_cover()
 
     def on_cover_note(self, text):
