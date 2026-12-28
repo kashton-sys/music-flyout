@@ -78,6 +78,7 @@ CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level ba
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
 COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
+HD_RETRY_SECONDS = (5, 15, 30, 60)  # after pressing the reload button: waits between searches for a sharp cover
 EQ_FILE = "nowplayingflyout.txt"
 EQ_URL = "https://sourceforge.net/projects/equalizerapo/"
 
@@ -114,6 +115,7 @@ class Media(QObject):
     state = Signal(dict)
     cover = Signal(bytes)
     cover_note = Signal(str)  # what the badge on the cover says
+    cover_busy = Signal(bool)  # still working on the picture (lights up the reload button)
     failed = Signal(str)
 
     def __init__(self):
@@ -122,22 +124,32 @@ class Media(QObject):
         self.manager = None
         self.art_key = None
         self.cover_task = None
+        self.cover_app = ""
+        self.has_song = False
+        self.keep_checking = False  # the reload button was pressed for this song
+        self.hd_searching = None  # the song a sharp cover is being searched for right now
         self.stopping = False  # set when the app closes, so this thread stops talking to the card
         self.hd_covers = True
         self.hd_cache = {}
         threading.Thread(target=self.run, daemon=True).start()
 
     async def upgrade_cover(self, key, original):
-        """Swap the small cover Windows gives us for a large one (up to 3000 px) from iTunes search."""
+        """Swap the small cover Windows gives us for a large one (up to 3000 px) from iTunes search.
+        False if there was none to be found (this time)."""
         title, artist, album = key
         if not artist:
-            return
+            return True
         limit = match_limit
         data = self.hd_cache.get(key)
         if not data:
-            data = await self.loop.run_in_executor(None, find_hd_cover, title, artist, album, original)
+            self.hd_searching = key
+            try:
+                data = await self.loop.run_in_executor(None, find_hd_cover, title, artist, album, original)
+            finally:
+                if self.hd_searching == key:
+                    self.hd_searching = None
             if limit != match_limit:
-                return  # the setting changed while searching: a newer search takes over
+                return True  # the setting changed while searching: a newer search takes over
             if data:  # failures aren't remembered, so a song is retried once the network is up
                 if len(self.hd_cache) >= 20:  # big pictures: keep only a few in memory
                     self.hd_cache.clear()
@@ -148,6 +160,28 @@ class Media(QObject):
                 self.cover_note.emit("HD from " + COVER_SOURCES.get(hash(data), "online"))
             else:
                 self.cover_note.emit("No HD found")
+        return bool(data)
+
+    def reload_cover(self):
+        """The reload button: get the picture again and keep checking until it is there."""
+        self.loop.call_soon_threadsafe(self.start_reload)
+
+    def start_reload(self):
+        key = self.art_key
+        if not key or not self.has_song:
+            self.cover_busy.emit(False)
+            return
+        self.keep_checking = True
+        if self.hd_searching == key and not self.cover_task.done():
+            self.cover_busy.emit(True)
+            return  # already searching: it carries on by itself if this search finds nothing
+        self.hd_cache.pop(key, None)
+        self.start_cover(key)
+
+    def start_cover(self, key):
+        if self.cover_task:
+            self.cover_task.cancel()  # stop trying for the previous song
+        self.cover_task = self.loop.create_task(self.load_cover(key, self.cover_app))
 
     def run(self):
         asyncio.set_event_loop(self.loop)
@@ -167,16 +201,24 @@ class Media(QObject):
                     break
                 self.state.emit(info)
                 key = (info.get("title"), info.get("artist"), info.get("album"))
-                if info.get("title") and key != self.art_key:
-                    self.art_key = key
-                    if self.cover_task:
-                        self.cover_task.cancel()  # stop trying for the previous song
-                    self.cover_task = self.loop.create_task(self.load_cover(key, info.get("app")))
+                self.has_song = bool(info.get("title"))
+                if self.has_song and key != self.art_key:
+                    self.art_key, self.cover_app, self.keep_checking = key, info.get("app"), False
+                    self.start_cover(key)
             except Exception:
                 log("poll error:", traceback.format_exc())
             await asyncio.sleep(0.5)
 
     async def load_cover(self, key, app):
+        self.cover_busy.emit(True)
+        try:
+            await self.try_cover(key, app)
+        finally:
+            # A newer attempt may have taken over: then it decides when the work is done.
+            if asyncio.current_task() is self.cover_task and not self.stopping:
+                self.cover_busy.emit(False)
+
+    async def try_cover(self, key, app):
         """Show the song's picture. Players often announce a song before its picture is
         ready, so keep trying until it loads or another song starts."""
         tries = 0
@@ -197,13 +239,27 @@ class Media(QObject):
                 self.cover.emit(small)
                 self.cover_note.emit("Searching for HD..." if self.hd_covers and key[1] else "Original")
                 if self.hd_covers:
-                    await self.upgrade_cover(key, trim_spotify(image, app))
+                    await self.search_hd(key, trim_spotify(image, app))
                 return
             if tries == 1:
                 log("picture for", key[0], "did not load, retrying:", problem)
-                self.cover.emit(b"")  # don't leave the previous song's picture up
+                if not self.keep_checking:
+                    self.cover.emit(b"")  # don't leave the previous song's picture up
+            if self.has_song:
+                self.cover_note.emit("No picture yet, still checking (try %d)" % tries)
             # Quick at first, then every 10 seconds for as long as the song is on.
             await asyncio.sleep(COVER_RETRY_SECONDS[min(tries, len(COVER_RETRY_SECONDS)) - 1])
+
+    async def search_hd(self, key, original):
+        """Search once, or a few more times if the reload button was pressed."""
+        found = await self.upgrade_cover(key, original)
+        for number, wait in enumerate(HD_RETRY_SECONDS, 2):
+            if found or not (self.keep_checking and self.hd_covers) or self.art_key != key or self.stopping:
+                return
+            self.cover_note.emit("No HD yet, checking again (try %d of %d)" % (number, len(HD_RETRY_SECONDS) + 1))
+            await asyncio.sleep(wait)
+            if self.art_key == key and not self.stopping:
+                found = await self.upgrade_cover(key, original)
 
     async def read(self):
         session = self.manager.get_current_session()
@@ -527,6 +583,7 @@ class DemoMedia(QObject):
     """Made-up song data, for previewing the look without Windows."""
     state = Signal(dict)
     cover = Signal(bytes)
+    cover_busy = Signal(bool)
     failed = Signal(str)
 
     def __init__(self):
@@ -556,6 +613,10 @@ class DemoMedia(QObject):
         buffer.open(QIODevice.WriteOnly)
         image.save(buffer, "PNG")
         self.cover.emit(bytes(data))
+
+    def reload_cover(self):
+        self.emit_all()
+        self.cover_busy.emit(False)
 
     def tick(self):
         if self.info["playing"]:
@@ -1209,6 +1270,9 @@ class Cover(QWidget):
         self.pixmap = None
         self.scaled_cache = (None, None)
         self.setMouseTracking(True)
+        self.reload_button = button("cover", "\ue72c", "Reload the picture. Lit up while it is still checking",
+                                    owner.reload_cover, checkable=True)
+        self.reload_button.setParent(self)
         self.set_cover_size(ART_SIZE)
 
     def scaled_pixmap(self, size):
@@ -1237,7 +1301,14 @@ class Cover(QWidget):
         self.size_px = int(size)
         total = self.size_px + 2 * self.margin()
         self.setFixedSize(total, total)
+        self.place_button()
         self.update()
+
+    def place_button(self):
+        """The reload button sits in the picture's bottom right corner."""
+        side, gap = self.owner.px(26), self.owner.px(6)
+        rect = self.cover_rect()
+        self.reload_button.setGeometry(rect.right() + 1 - side - gap, rect.bottom() + 1 - side - gap, side, side)
 
     def radius(self):
         return max(4, round(max(10 * self.owner.scale, self.size_px * 0.03)))
@@ -1501,6 +1572,7 @@ class Flyout(QWidget):
         media.cover.connect(self.on_cover_image)
         if hasattr(media, "cover_note"):
             media.cover_note.connect(self.on_cover_note)
+        media.cover_busy.connect(self.cover.reload_button.setChecked)
         media.failed.connect(lambda text: self.title.set_full_text(text))
         self.volume_timer = QTimer(self, interval=700, timeout=self.sync_volume)
         self.volume_timer.start()
@@ -1715,6 +1787,7 @@ class Flyout(QWidget):
         for widget in (self.min_button, self.max_button, self.close_button):
             widget.setFixedSize(px(24), px(22))
         self.volume_label.setMinimumWidth(px(36))
+        self.cover.place_button()
         self.restyle()
 
     def restyle(self):
@@ -1747,6 +1820,10 @@ class Flyout(QWidget):
             QPushButton[role="primary"]:pressed {{ background: rgba(255,255,255,180); }}
             QPushButton[role="window"] {{ font-size: {px(10)}px; color: rgba(255,255,255,115); border-radius: 4px; }}
             QPushButton[role="window"]:hover {{ color: white; background: rgba(255,255,255,41); }}
+            QPushButton[role="cover"] {{ font-size: {px(12)}px; background: rgba(0,0,0,120);
+                                        border-radius: {px(26) // 2}px; }}
+            QPushButton[role="cover"]:hover {{ background: rgba(0,0,0,190); }}
+            QPushButton[role="cover"]:checked {{ background: {accent}; color: {on_accent}; }}
             QPushButton[role="chip"] {{ font-family: "Segoe UI"; font-size: {small:.1f}pt;
                 background: rgba(255,255,255,28); color: rgba(255,255,255,210);
                 border-radius: {px(13)}px; padding: {px(5)}px {px(12)}px; }}
@@ -2051,10 +2128,14 @@ class Flyout(QWidget):
         self.seek_guard_until = _now() + 1.5
         self.media.command("seek", float(self.seek.value()))
 
+    def reload_cover(self):
+        self.cover.reload_button.setChecked(True)  # lit until the picture is done
+        self.media.reload_cover()
+
     def on_cover_note(self, text):
         picture = self.cover.pixmap
         if picture is None:
-            self.cover_status.set_full_text("")
+            self.cover_status.set_full_text(text if "still checking" in text else "")
         else:
             self.cover_status.set_full_text("%s  |  %d px" % (text, min(picture.width(), picture.height())))
 
