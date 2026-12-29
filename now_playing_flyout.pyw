@@ -65,6 +65,8 @@ LAYOUTS = [("beside", "Beside (default)"), ("overlay", "Overlay: picture fills t
 FOLDING = ("overlay", "mini", "strip")  # these keep the less used controls behind "More"
 SMALLEST = {"overlay": (420, 440), "mini": (350, 0), "strip": (920, 0), "split": (940, 0)}
 SMALL_COVER = 88  # in mini and strip
+LEAST_COVER = 100  # the smallest you can drag it to beside the controls
+COVER_SIZES = [(0.4, "Small picture"), (0.65, "Medium picture"), (1.0, "Big picture")]  # share of the card's height
 MAX_TEXT_SCALE = 2.2
 EDGE = 8
 MARGIN = 24
@@ -90,6 +92,10 @@ COVER_SEARCH_TRIES = (5, 10, 20, 40)  # failed tries after which the picture is 
 HD_RETRY_SECONDS = (5, 15, 30, 60)  # after pressing the reload button: waits between searches for a sharp cover
 EQ_FILE = "nowplayingflyout.txt"
 EQ_URL = "https://sourceforge.net/projects/equalizerapo/"
+UPDATE_URL = "https://github.com/kashton-sys/music-flyout/releases/latest/download/version.json"
+UPDATE_FIRST_CHECK_MS = 3 * 60 * 1000   # not right at sign-in, when the PC is busy
+UPDATE_CHECK_MS = 6 * 60 * 60 * 1000
+LAUNCHER = os.path.join(os.environ.get("LOCALAPPDATA", ""), "MusicFlyoutLauncher", "Music Flyout Launcher.exe")
 
 
 def flag(settings, key, default=False):
@@ -1779,7 +1785,8 @@ class Flyout(QWidget):
         self.seek_guard_until = 0.0
         self.syncing = False
         self.cover_drag = None
-        self.cover_share = float(self.settings.value("cover_share", 1.0))
+        self.cover_share = float(self.settings.value("cover_share", 1.0))  # full screen
+        self.card_cover = max(0.1, min(1.0, float(self.settings.value("card_cover", 1.0))))  # small card
         self.build()
         self.apply_scale(1.0, force=True)
         self.place(self.placement())
@@ -2122,8 +2129,7 @@ class Flyout(QWidget):
                 layout.invalidate()
             column = self.info_box.totalMinimumSize().height() + 2 * self.px(16)
             self.base_height = max(column, self.measure_base_height())
-            # Wide enough for a cover as tall as the card, with the column beside it.
-            self.base_width = self.base_height + self.px(16) + COLUMN_WIDTH
+            self.base_width = self.beside_width()
         else:
             self.cover.set_cover_size(230 if self.placed == "split" else SMALL_COVER)
             for layout, _spacing in self.stage_boxes:
@@ -2140,6 +2146,36 @@ class Flyout(QWidget):
             self.setMinimumSize(self.base_width, self.base_height)
         self.apply_scale(self.fitting_scale(), force=True)
         QTimer.singleShot(0, self.fit_cover)
+
+    def beside_width(self):
+        """Smallest width (at normal scale): the cover, as big as was chosen, with the column beside it."""
+        cover = max(math.ceil(LEAST_COVER * 1.07) + 4, math.ceil((self.base_height - 32) * self.card_cover))
+        return cover + 3 * 16 + COLUMN_WIDTH
+
+    def set_card_cover(self, share):
+        """Another picture size on the small card. The card gets narrower or wider with it."""
+        width, before = self.width(), self.cover.width()
+        self.card_cover = max(0.1, min(1.0, share))
+        self.base_width = self.beside_width()
+        self.setMinimumSize(self.base_width, self.base_height)
+        self.cover.set_cover_size(self.beside_cover())
+        # Wide enough for the text size that goes with this height, so the picture gets its full size.
+        scale = math.floor(max(1.0, min(self.height() / self.base_height, MAX_TEXT_SCALE)) * 20) / 20
+        self.resize(max(width + self.cover.width() - before, math.ceil(scale * self.base_width)), self.height())
+
+    def beside_cover(self):
+        return max(self.px(LEAST_COVER), int(((self.height() - 2 * self.px(16)) * self.card_cover - 4) / 1.07))
+
+    def pick_cover_size(self, share):
+        if self.side:
+            self.cover_share = share
+            self.settings.setValue("cover_share", share)
+            self.fit_cover()
+        else:
+            self.set_card_cover(share)
+            self.settings.setValue("card_cover", self.card_cover)
+            self.keep_on_screen()
+            QTimer.singleShot(0, self.fit_cover)
 
     def set_layout(self, name):
         if name == self.layout_name:
@@ -2179,7 +2215,9 @@ class Flyout(QWidget):
         self.save_geometry()
 
     def contextMenuEvent(self, event):
-        self.pick_from(None, LAYOUTS, {}, self.layout_name, self.set_layout, event.globalPos())
+        sizes = COVER_SIZES if self.placed == "beside" else []
+        self.pick_from(None, LAYOUTS, {}, self.layout_name, self.set_layout, event.globalPos(),
+                       [(text, lambda s=share: self.pick_cover_size(s)) for share, text in sizes])
 
     # ---- size and style ----------------------------------------------------
     def px(self, value):
@@ -2286,8 +2324,9 @@ class Flyout(QWidget):
             room = min(self.height() - 2 * pad, self.width() - 2 * pad - 2 * self.px(16) - 2 * self.px(COLUMN_WIDTH))
             return max(self.px(120), int((room - 4) / 1.07))
         else:
-            # As tall as the card, as long as the column beside it keeps its room.
-            room = min(self.height() - 2 * pad, self.width() - 2 * pad - self.top.spacing() - self.px(COLUMN_WIDTH))
+            # As big as was chosen, as long as the column beside it keeps its room.
+            room = self.width() - 2 * pad - self.top.spacing() - self.px(COLUMN_WIDTH)
+            return max(self.px(LEAST_COVER), min(self.beside_cover(), int((room - 4) / 1.07)))
         return max(self.px(ART_SIZE), int((room - 4) / (1.03 if self.side else 1.07)))  # leave the shadow margin free
 
     def resizeEvent(self, event):
@@ -2425,7 +2464,12 @@ class Flyout(QWidget):
         if self.cover_drag:
             start, start_size, room = self.cover_drag
             delta = event.globalPosition().toPoint() - start
-            size = int(max(self.px(ART_SIZE), min(room, start_size + max(delta.x(), delta.y()))))
+            wanted = start_size + (max if delta.x() + delta.y() > 0 else min)(delta.x(), delta.y())
+            if not self.side:
+                size = max(self.px(LEAST_COVER), min(room, wanted))
+                self.set_card_cover((size * 1.07 + 5) / (self.height() - 2 * self.px(16)))
+                return
+            size = int(max(self.px(ART_SIZE), min(room, wanted)))
             self.cover_share = size / room
             self.cover.set_cover_size(size)
             return
@@ -2446,6 +2490,10 @@ class Flyout(QWidget):
             self.cover_drag = (event.globalPosition().toPoint(), self.cover.size_px, self.cover_room())
             return
         edges = self.edges_at(pos)
+        if not edges and self.placed == "beside" and self.on_cover(pos):  # changes just the picture
+            self.cover_drag = (event.globalPosition().toPoint(), self.cover.size_px,
+                               int((self.height() - 2 * self.px(16) - 4) / 1.07))
+            return
         if not edges and self.on_cover(pos):
             edges = Qt.RightEdge | Qt.BottomEdge  # dragging the cover grows the card, and the cover with it
         if edges:
@@ -2456,7 +2504,12 @@ class Flyout(QWidget):
     def mouseReleaseEvent(self, event):
         if self.cover_drag and event.button() == Qt.LeftButton:
             self.cover_drag = None
-            self.settings.setValue("cover_share", self.cover_share)
+            if self.side:
+                self.settings.setValue("cover_share", self.cover_share)
+            else:
+                self.settings.setValue("card_cover", self.card_cover)
+                self.keep_on_screen()  # (and remember the new size)
+                self.fit_cover()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and not self.on_cover(event.position().toPoint()):
@@ -2679,7 +2732,7 @@ class Flyout(QWidget):
         if not self.effects.apply() and self.effects.error and tray:
             tray.showMessage(APP_NAME, self.effects.error, QSystemTrayIcon.Warning)
 
-    def pick_from(self, chip, labels, tips, current, choose, where=None):
+    def pick_from(self, chip, labels, tips, current, choose, where=None, more=()):
         """A small drop-down menu under a chip, one tick for the current choice."""
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -2695,6 +2748,10 @@ class Flyout(QWidget):
             action.setChecked(key == current)
             action.setToolTip(tips.get(key, text))
             action.triggered.connect(lambda _checked=False, k=key: choose(k))
+        if more:
+            menu.addSeparator()
+        for text, run in more:
+            menu.addAction(text).triggered.connect(lambda _checked=False, f=run: f())
         menu.exec(where or chip.mapToGlobal(QPoint(0, chip.height() + self.px(4))))
         self.update_sound_chips()  # (a chip that is a toggle flips when clicked; put it right)
 
@@ -2926,6 +2983,10 @@ def main():
                 action.setChecked(action.data() == flyout.layout_name)
         layout_menu.aboutToShow.connect(tick_layout)
         menu.addAction(native_action)
+        notice_action = QAction("Tell me when there is a new version", menu, checkable=True)
+        notice_action.triggered.connect(lambda on: settings.setValue("update_notice", on))
+        menu.aboutToShow.connect(lambda: notice_action.setChecked(flag(settings, "update_notice", True)))
+        menu.addAction(notice_action)
         menu.addSeparator()
         # The date of this file, written the same way as in the Music Flyout Launcher.
         built = datetime.datetime.fromtimestamp(os.path.getmtime(os.path.abspath(__file__)))
@@ -2937,6 +2998,8 @@ def main():
         tray.activated.connect(lambda reason: flyout.toggle_visible()
                                if reason == QSystemTrayIcon.Trigger else None)
         tray.show()
+        if not DEMO:
+            notice = UpdateNotice(settings, tray)  # (kept in a variable, so it stays alive)
 
     if "--background" not in sys.argv:
         flyout.present()
@@ -2951,6 +3014,61 @@ def main():
     code = app.exec()
     log("closed normally, exit code", code)
     return code
+
+
+class UpdateNotice(QObject):
+    """Now and then looks on GitHub for a newer version, and tells about each one once.
+    Installing it is up to the launcher. "update_notice" turns this off (menu or launcher)."""
+    found = Signal(dict)
+
+    def __init__(self, settings, tray, url=UPDATE_URL, app_file=None):
+        super().__init__()
+        self.settings, self.tray, self.url = settings, tray, url
+        self.app_file = app_file or os.path.abspath(__file__)
+        self.told = False  # the last message was about an update, so clicking it opens the launcher
+        self.found.connect(self.tell)
+        tray.messageClicked.connect(self.open_launcher)
+        self.timer = QTimer(self, interval=UPDATE_CHECK_MS, timeout=self.check)
+        QTimer.singleShot(UPDATE_FIRST_CHECK_MS, self.check)
+        self.timer.start()
+
+    def enabled(self):
+        return flag(self.settings, "update_notice", True)
+
+    def check(self):
+        if self.enabled():
+            threading.Thread(target=self.look, name="update-check", daemon=True).start()
+
+    def look(self):
+        import hashlib
+        import json
+        import urllib.request
+        try:
+            request = urllib.request.Request(self.url, headers={"User-Agent": "NowPlayingFlyout"})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                info = json.loads(response.read(100_000).decode("utf-8"))
+            with open(self.app_file, "rb") as f:
+                mine = hashlib.sha256(f.read()).hexdigest().upper()
+            built = datetime.datetime.strptime(info["built"], "%Y-%m-%d %H:%M:%S")
+            here = datetime.datetime.fromtimestamp(os.path.getmtime(self.app_file))
+            if info["appSha256"] != mine and built > here:
+                self.found.emit(info)
+        except Exception as error:  # offline, most likely; it tries again later
+            log("could not look for updates:", type(error).__name__, error)
+
+    def tell(self, info):
+        if not self.enabled() or str(self.settings.value("update_told")) == info["tag"]:
+            return
+        self.settings.setValue("update_told", info["tag"])
+        self.told = True
+        how = "Click here to open the launcher." if os.path.exists(LAUNCHER) else "Open the Music Flyout Launcher to get it."
+        self.tray.showMessage("New Music Flyout version", (str(info.get("news", ""))[:120] + "\n" + how).strip(),
+                              QSystemTrayIcon.Information)
+
+    def open_launcher(self):
+        if self.told and os.path.exists(LAUNCHER):
+            os.startfile(LAUNCHER)
+        self.told = False
 
 
 def record_problems():
