@@ -1404,7 +1404,7 @@ class Cover(QWidget):
         return result
 
     def margin(self):
-        return 2 + round(self.size_px * 0.035)
+        return 2 + round(self.size_px * (0.015 if self.owner.side else 0.035))  # maximised: more picture, less shadow
 
     def set_cover_size(self, size):
         self.size_px = int(size)
@@ -1880,7 +1880,7 @@ class Flyout(QWidget):
         self.scale = scale
         px = self.px
         pad = px(16)
-        self.card.setContentsMargins(pad, pad + (px(6) if self.side else 0), pad, pad)
+        self.card.setContentsMargins(pad, px(6) if self.side else pad, pad, px(6) if self.side else pad)
         self.card.setSpacing(px(10))
         self.rows_box.setContentsMargins(0, px(8), 0, 0)
         self.rows_box.setSpacing(px(7))
@@ -1964,12 +1964,11 @@ class Flyout(QWidget):
     def cover_room(self):
         pad = self.px(16)
         if self.side:
-            room = min(self.height() - 2 * pad - self.window_buttons.sizeHint().height() - self.px(6),
-                       int(self.width() * 0.62))
+            room = min(self.height() - 2 * self.px(6), int(self.width() * 0.62))
         else:
             # As tall as the card, as long as the column beside it keeps its room.
             room = min(self.height() - 2 * pad, self.width() - 2 * pad - self.top.spacing() - self.px(COLUMN_WIDTH))
-        return max(self.px(ART_SIZE), int((room - 4) / 1.07))  # leave the shadow margin free
+        return max(self.px(ART_SIZE), int((room - 4) / (1.03 if self.side else 1.07)))  # leave the shadow margin free
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1990,6 +1989,9 @@ class Flyout(QWidget):
         if abs(size - self.cover.size_px) > 2:
             self.cover.set_cover_size(size)
         if self.side:
+            self.window_buttons.adjustSize()
+            self.window_buttons.move(self.width() - self.window_buttons.width() - self.px(16), self.px(12))
+            self.window_buttons.raise_()
             free = self.width() - self.cover.width() - self.top.spacing() - 2 * self.px(16) - 4
             self.info_holder.setFixedWidth(max(self.px(220), min(self.px(340), free)))
 
@@ -2003,7 +2005,7 @@ class Flyout(QWidget):
         self.title.lines, self.artist.lines, self.cover_status.lines = (3, 2, 2) if side else (2, 1, 1)
         if side:
             self.info_box.insertWidget(2, self.cover_status)  # right above the title
-            self.card.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)
+            self.window_buttons.setParent(self)  # floats in the corner, so the cover can use the full height
             self.top.insertStretch(0, 1)
             self.top.addStretch(1)
             self.top.setStretchFactor(self.info_holder, 0)
@@ -2021,6 +2023,7 @@ class Flyout(QWidget):
         self.refresh_effects(force=True)
         self.window_buttons.show()
         self.update_album()
+        self.cover.set_cover_size(self.cover.size_px)  # its margin differs between the two layouts
         self.apply_scale(self.fitting_scale(), force=True)
         QTimer.singleShot(0, self.fit_cover)
 
