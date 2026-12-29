@@ -44,7 +44,7 @@ STARTED = time.monotonic()  # to log how long startup takes
 
 from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage,
-                           QLinearGradient, QPainter, QPainterPath, QPixmap)
+                           QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
                                QPushButton, QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QSystemTrayIcon, QVBoxLayout,
@@ -57,7 +57,14 @@ DEMO = "--demo" in sys.argv
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "NowPlayingFlyout")
 COLUMN_WIDTH = 330  # everything beside the cover
 ART_SIZE = 180
-CARD_LAYOUT = "beside"  # a size saved with another arrangement is not used
+# How the small card can be arranged (chosen in the menus). Full screen always looks the same.
+LAYOUTS = [("beside", "Beside (default)"), ("overlay", "Overlay: picture fills the card"),
+           ("equalizer", "Equalizer: upright tone sliders"), ("dials", "Dials: round tone knobs"),
+           ("mini", "Mini: just the basics"), ("split", "Split: picture in the middle"),
+           ("strip", "Strip: one long bar")]
+FOLDING = ("overlay", "mini", "strip")  # these keep the less used controls behind "More"
+SMALLEST = {"overlay": (420, 440), "mini": (350, 0), "strip": (920, 0), "split": (940, 0)}
+SMALL_COVER = 88  # in mini and strip
 MAX_TEXT_SCALE = 2.2
 EDGE = 8
 MARGIN = 24
@@ -1372,6 +1379,109 @@ class ToneSlider(JumpSlider):
         super().paintEvent(event)
 
 
+class ToneDial(QWidget):
+    """Another look for one of the tone sliders: an upright slider or a round knob. It only
+    shows and changes that slider's value. Drag or scroll; double-click resets to 0."""
+
+    def __init__(self, owner, slider, name):
+        super().__init__()
+        self.owner, self.slider, self.name = owner, slider, name
+        self.start = None
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(slider.toolTip().split(" (double")[0] + " (drag or scroll, double-click to reset)")
+        slider.valueChanged.connect(lambda _value: self.update())
+
+    def round(self):
+        return self.owner.layout_name == "dials"
+
+    def apply_scale(self):
+        self.setMinimumSize(self.owner.px(70), self.owner.px(74 if self.round() else 104))
+        self.setFixedHeight(self.owner.px(74 if self.round() else 104))
+
+    def track(self):
+        """Top and bottom of the upright slider's travel."""
+        return self.owner.px(22), self.height() - self.owner.px(22)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.start = (event.position().y(), self.slider.value())
+            if not self.round():
+                self.move_to(event.position().y())
+            event.accept()
+
+    def move_to(self, y):
+        top, bottom = self.track()
+        low, high = self.slider.minimum(), self.slider.maximum()
+        self.slider.setValue(round(high - (y - top) / max(1, bottom - top) * (high - low)))
+
+    def mouseMoveEvent(self, event):
+        if self.start and event.buttons() & Qt.LeftButton:
+            if self.round():
+                self.slider.setValue(round(self.start[1] + (self.start[0] - event.position().y()) / self.owner.px(5)))
+            else:
+                self.move_to(event.position().y())
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self.start = None
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        self.start = None
+        self.slider.setValue(0)
+        event.accept()
+
+    def wheelEvent(self, event):
+        turn = event.angleDelta().y()
+        if turn:
+            self.slider.setValue(self.slider.value() + (1 if turn > 0 else -1))
+        event.accept()
+
+    def paintEvent(self, _event):
+        px, value = self.owner.px, self.slider.value()
+        low, high = self.slider.minimum(), self.slider.maximum()
+        accent = QColor(*(round(255 * min(1, v)) for v in self.owner.accent))
+        dim, middle = QColor(255, 255, 255, 51), self.width() / 2
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        font = QFont("Segoe UI")
+        font.setPixelSize(px(11))
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255, 190))
+        line = px(16)
+        painter.drawText(QRect(0, self.height() - line, self.width(), line), Qt.AlignCenter, self.name)
+        if self.round():
+            size = self.height() - line - px(6)
+            ring = QRectF(middle - size / 2, px(3), size, size)
+            painter.drawText(ring, Qt.AlignCenter, "%+d" % value)
+            pen = QPen(dim, px(4))
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(ring, -45 * 16, 270 * 16)
+            if value:  # filled from the top (0) towards the value
+                pen.setColor(accent)
+                painter.setPen(pen)
+                painter.drawArc(ring, 90 * 16, round(-270 * 16 * value / (high - low)))
+            angle = math.radians(90 - 270 * value / (high - low))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawEllipse(QRectF(middle + math.cos(angle) * size / 2 - px(4),
+                                       ring.center().y() - math.sin(angle) * size / 2 - px(4), px(8), px(8)))
+            return
+        painter.drawText(QRect(0, 0, self.width(), line), Qt.AlignCenter, "%+d" % value)
+        top, bottom = self.track()
+        zero, here = [top + (high - v) / (high - low) * (bottom - top) for v in (0, value)]
+        wide = px(5)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(dim)
+        painter.drawRoundedRect(QRectF(middle - wide / 2, top, wide, bottom - top), wide / 2, wide / 2)
+        painter.drawRect(QRectF(middle - px(8), zero - 0.75, px(16), 1.5))
+        painter.setBrush(accent)
+        painter.drawRect(QRectF(middle - wide / 2, min(zero, here), wide, abs(here - zero)))
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(QRectF(middle - px(7), here - px(7), px(14), px(14)))
+
+
 class Cover(QWidget):
     """The cover picture with rounded corners and a soft shadow."""
 
@@ -1653,6 +1763,14 @@ class Flyout(QWidget):
         self.setMouseTracking(True)
         self.scale = 1.0
         self.side = False
+        self.layout_name = str(self.settings.value("layout", "beside"))
+        if self.layout_name not in dict(LAYOUTS):
+            self.layout_name = "beside"
+        self.placed = "beside"  # how the parts are arranged right now
+        self.stage, self.stage_boxes = None, []
+        self.more_open = flag(self.settings, "more_open")
+        self.new_size = False  # another layout was chosen while maximised
+        self.effects_available = None
         self.info = {}
         self.last_key = None
         self.first_state = True
@@ -1664,14 +1782,10 @@ class Flyout(QWidget):
         self.cover_share = float(self.settings.value("cover_share", 1.0))
         self.build()
         self.apply_scale(1.0, force=True)
-        self.base_width = COLUMN_WIDTH + 400  # until measured
-        self.base_height = self.measure_base_height()  # with the volume bars, so they always have room
+        self.place(self.placement())
         for widget in self.volume_widgets + (self.meter,):
             widget.hide()
         self.sync_volume()
-        # Wide enough for a cover as tall as the card, with the column beside it.
-        self.base_width = self.base_height + self.top.spacing() + COLUMN_WIDTH
-        self.setMinimumSize(self.base_width, self.base_height)
         self.restore_geometry()
         media.state.connect(self.on_state)
         media.cover.connect(self.on_cover_image)
@@ -1702,6 +1816,7 @@ class Flyout(QWidget):
 
         self.info_box = QVBoxLayout()
         self.info_box.setSpacing(2)
+        self.info_box.setContentsMargins(9, 0, 9, 0)
         self.header = QHBoxLayout()  # where the cover came from, and the window buttons
         self.info_box.addLayout(self.header)
         self.info_box.addStretch(1)
@@ -1721,7 +1836,13 @@ class Flyout(QWidget):
         for widget in (self.prev_button, self.play_button, self.next_button):
             self.controls.addWidget(widget)
         self.controls.addStretch(1)
-        self.info_box.addLayout(self.controls)
+        self.more_button = button("chip", "More", "Show or hide the other controls", self.toggle_more, checkable=True)
+        self.controls.addWidget(self.more_button)
+        self.controls_holder = QWidget()
+        self.controls_holder.setMouseTracking(True)
+        self.controls.setContentsMargins(0, 0, 0, 0)
+        self.controls_holder.setLayout(self.controls)
+        self.info_box.addWidget(self.controls_holder)
         self.rows_box = QVBoxLayout()  # timeline, sliders and chips, filled in below
         self.info_box.addLayout(self.rows_box)
         self.info_box.addStretch(1)
@@ -1832,7 +1953,15 @@ class Flyout(QWidget):
         sound.addStretch(1)
         self.update_sound_chips()
 
-        self.rows = (self.progress_row, self.mixer, self.sound_row, self.chips_row)
+        self.dials = QWidget()  # the tone sliders' other look (equalizer and dials layouts)
+        dials = QHBoxLayout(self.dials)
+        dials.setContentsMargins(0, 0, 0, 0)
+        self.tone_dials = [ToneDial(self, slider, name) for slider, name in (
+            (self.bass, "Bass"), (self.treble, "Treble"), (self.loudness, "Loudness"))]
+        for dial in self.tone_dials:
+            dials.addWidget(dial)
+
+        self.rows = (self.progress_row, self.mixer, self.dials, self.sound_row, self.chips_row)
         for row_widget in self.rows:
             row_widget.setMouseTracking(True)
             self.rows_box.addWidget(row_widget)
@@ -1866,9 +1995,191 @@ class Flyout(QWidget):
             widget.ensurePolished()
         header = max(self.px(22), self.cover_status.fontMetrics().lineSpacing() + 2)
         song = 2 * self.title.fontMetrics().lineSpacing() + self.artist.fontMetrics().lineSpacing() + 4
-        rows = sum(w.sizeHint().height() for w in self.rows) + (len(self.rows) - 1) * self.rows_box.spacing()
+        shown = [w for w in self.rows if w is self.progress_row or not w.isHidden()]
+        rows = sum(w.sizeHint().height() for w in shown) + (len(shown) - 1) * self.rows_box.spacing()
         gaps = 7 * self.info_box.spacing() + self.px(8)
         return header + song + self.px(42) + rows + gaps + 2 * self.px(16) + 4
+
+    # ---- layouts -----------------------------------------------------------
+    def placement(self):
+        """Equalizer and dials are the default arrangement with another look for the tone sliders."""
+        return self.layout_name if self.layout_name in ("overlay", "mini", "split", "strip") else "beside"
+
+    def folded(self):
+        return self.placed in FOLDING and not self.more_open
+
+    def show_parts(self):
+        """Shows what belongs in this layout, as far as this PC has it."""
+        available, folded = self.effects_available is not False, self.folded()
+        dials = self.layout_name in ("equalizer", "dials")
+        tones = available and (not folded or self.placed == "strip")
+        for widget in self.tone_widgets:
+            widget.setVisible(tones and not dials)
+        self.dials.setVisible(tones and dials)
+        self.eq_notice.setVisible(not available and not folded)
+        self.sound_row.setVisible(available and not folded)
+        self.chips_row.setVisible(not folded)
+        self.more_button.setVisible(self.placed in FOLDING)
+        self.more_button.setChecked(self.more_open)
+        self.more_button.setText("Less" if self.more_open else "More")
+
+    def place(self, kind):
+        """Moves the card's parts into the arrangement `kind` and measures how small it can be."""
+        self.setUpdatesEnabled(False)
+        songs = (self.cover_status, self.window_buttons, self.title, self.artist, self.album, self.controls_holder)
+        parts = (self.cover,) + songs + self.rows
+        hidden = {widget: widget.isHidden() for widget in parts}
+        for widget in parts:
+            widget.setParent(None)
+        if self.stage:
+            self.card.removeWidget(self.stage)
+            self.stage.hide()
+            self.stage.deleteLater()
+        self.stage, self.stage_boxes, self.placed = None, [], kind
+        self.info_holder.setVisible(kind == "beside")
+        self.card.setStretch(0, 1 if kind == "beside" else 0)
+        self.title.lines, self.artist.lines, self.cover_status.lines = (1 if kind in ("mini", "strip") else 2), 1, 1
+        if kind == "beside":
+            self.top.insertWidget(0, self.cover, 0, Qt.AlignVCenter)
+            self.header.addWidget(self.cover_status, 1)
+            self.header.addWidget(self.window_buttons, 0, Qt.AlignTop)
+            for number, widget in enumerate((self.title, self.artist, self.album, self.controls_holder), 2):
+                self.info_box.insertWidget(number, widget)
+            for widget in self.rows:
+                self.rows_box.addWidget(widget)
+        else:
+            self.build_stage(kind)
+        for widget in parts:
+            widget.setVisible(not hidden[widget])
+        self.cover.setVisible(kind != "overlay")  # there the card itself paints the picture
+        self.update_album()
+        self.show_parts()
+        self.update_base()
+        self.setUpdatesEnabled(True)
+
+    def build_stage(self, kind):
+        self.stage = QWidget()
+        self.stage.setMouseTracking(True)
+
+        def box(layout, spacing, *items):
+            """Fills a row or column; a number is a stretch, a pair is a widget with its stretch."""
+            layout.setContentsMargins(0, 0, 0, 0)
+            self.stage_boxes.append((layout, spacing))
+            for item in items:
+                if isinstance(item, int):
+                    layout.addStretch(item)
+                    continue
+                item, stretch = item if isinstance(item, tuple) else (item, 0)
+                if isinstance(item, QWidget):
+                    layout.addWidget(item, stretch)
+                else:
+                    layout.addLayout(item, stretch)
+            return layout
+
+        def row(*items, spacing=8):
+            return box(QHBoxLayout(), spacing, *items)
+
+        def column(*items, spacing=5):
+            return box(QVBoxLayout(), spacing, *items)
+
+        top = row((self.cover_status, 1), self.window_buttons)
+        song = (self.title, self.artist, self.album)
+        if kind == "overlay":
+            whole = column(top, 1, *song, self.controls_holder, *self.rows, spacing=6)
+        elif kind == "mini":
+            beside = column(top, 1, *song, self.controls_holder, 1, spacing=2)
+            whole = column(row(self.cover, (beside, 1), spacing=12), *self.rows, 1, spacing=8)
+        elif kind == "split":
+            left = column(1, *song, self.controls_holder, self.progress_row, self.chips_row, 1, spacing=7)
+            right = column(top, 1, self.mixer, self.dials, self.sound_row, 1, spacing=9)
+            whole = row((left, 1), self.cover, (right, 1), spacing=16)
+        else:  # strip
+            text = column(1, *song, self.progress_row, 1, spacing=2)
+            sound = column(1, self.mixer, self.dials, 1)
+            corner = column(self.window_buttons, 1)
+            bar = row(self.cover, (text, 3), self.controls_holder, (sound, 3), corner, spacing=16)
+            extra = row(self.sound_row, self.chips_row, (self.cover_status, 1), spacing=16)
+            whole = column(1, bar, extra, 1, spacing=8)
+        self.stage.setLayout(whole)
+        self.card.addWidget(self.stage, 1)
+
+    def update_base(self):
+        """Works out the smallest size of the current arrangement, at normal scale."""
+        self.apply_scale(1.0, force=True)
+        # With the volume bars and the timeline, so they always have room.
+        absent = [w for w in self.volume_widgets + (self.meter, self.progress_row) if w.isHidden()]
+        if self.placed == "beside" and self.eq_notice.isHidden():
+            absent.append(self.eq_notice)  # a little air, and room for it on a PC without Equalizer APO
+        for widget in absent:
+            widget.show()
+        for grid in [self.mixer_grid] + [row.layout() for row in self.rows]:
+            grid.invalidate()
+        for text in (self.title, self.artist, self.cover_status):
+            text.ensurePolished()
+            text.setFixedHeight(text.lines * text.fontMetrics().lineSpacing() + 2)
+        if self.placed == "beside":
+            for layout in (self.header, self.rows_box, self.info_box):
+                layout.invalidate()
+            column = self.info_box.totalMinimumSize().height() + 2 * self.px(16)
+            self.base_height = max(column, self.measure_base_height())
+            # Wide enough for a cover as tall as the card, with the column beside it.
+            self.base_width = self.base_height + self.px(16) + COLUMN_WIDTH
+        else:
+            self.cover.set_cover_size(230 if self.placed == "split" else SMALL_COVER)
+            for layout, _spacing in self.stage_boxes:
+                layout.invalidate()
+            need = self.stage.layout().totalMinimumSize()
+            wide, high = SMALLEST[self.placed]
+            self.base_width = max(wide, need.width() + 2 * self.px(16))
+            self.base_height = max(high, need.height() + 2 * self.px(16))
+        for text in (self.title, self.artist, self.cover_status):
+            text.relayout()
+        for widget in absent:
+            widget.hide()
+        if not self.isMaximized():
+            self.setMinimumSize(self.base_width, self.base_height)
+        self.apply_scale(self.fitting_scale(), force=True)
+        QTimer.singleShot(0, self.fit_cover)
+
+    def set_layout(self, name):
+        if name == self.layout_name:
+            return
+        self.layout_name = name
+        self.settings.setValue("layout", name)
+        if self.isMaximized():
+            self.new_size = True
+            self.show_parts()
+            self.update_base()
+        else:
+            self.place(self.placement())
+            self.use_smallest()
+
+    def use_smallest(self):
+        self.settings.setValue("card_layout", self.layout_name)
+        self.resize(self.base_width, self.base_height)
+        self.keep_on_screen()
+        self.update()
+
+    def toggle_more(self):
+        scale, before = self.height() / self.base_height, self.base_height
+        self.more_open = not self.more_open
+        self.settings.setValue("more_open", self.more_open)
+        self.show_parts()
+        self.update_base()
+        if self.base_height != before:  # mini and strip grow and shrink; overlay has the room already
+            self.resize(self.width(), round(self.base_height * scale))
+            self.keep_on_screen()  # (and remember the new size)
+        self.update()
+
+    def keep_on_screen(self):
+        g = self.geometry()
+        area = (QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()).availableGeometry()
+        self.move(max(area.x(), min(g.x(), area.right() + 1 - g.width())),
+                  max(area.y(), min(g.y(), area.bottom() + 1 - g.height())))
+        self.save_geometry()
+
+    def contextMenuEvent(self, event):
+        self.pick_from(None, LAYOUTS, {}, self.layout_name, self.set_layout, event.globalPos())
 
     # ---- size and style ----------------------------------------------------
     def px(self, value):
@@ -1884,6 +2195,10 @@ class Flyout(QWidget):
         self.card.setSpacing(px(10))
         self.rows_box.setContentsMargins(0, px(8), 0, 0)
         self.rows_box.setSpacing(px(7))
+        for layout, spacing in self.stage_boxes:
+            layout.setSpacing(px(spacing))
+        for dial in self.tone_dials:
+            dial.apply_scale()
         self.top.setSpacing(px(16))
         self.controls.setSpacing(px(8))
         self.progress_row.layout().setSpacing(px(10))
@@ -1965,6 +2280,11 @@ class Flyout(QWidget):
         pad = self.px(16)
         if self.side:
             room = min(self.height() - 2 * self.px(6), int(self.width() * 0.62))
+        elif self.placed in ("mini", "strip"):
+            return self.px(SMALL_COVER)
+        elif self.placed == "split":
+            room = min(self.height() - 2 * pad, self.width() - 2 * pad - 2 * self.px(16) - 2 * self.px(COLUMN_WIDTH))
+            return max(self.px(120), int((room - 4) / 1.07))
         else:
             # As tall as the card, as long as the column beside it keeps its room.
             room = min(self.height() - 2 * pad, self.width() - 2 * pad - self.top.spacing() - self.px(COLUMN_WIDTH))
@@ -1994,13 +2314,17 @@ class Flyout(QWidget):
             self.window_buttons.raise_()
             free = self.width() - self.cover.width() - self.top.spacing() - 2 * self.px(16) - 4
             self.info_holder.setFixedWidth(max(self.px(220), min(self.px(340), free)))
+        for layout in (self.rows_box, self.info_box, self.top, self.card):  # after moving parts around, Qt can
+            layout.invalidate()                                             # keep using sizes from before
+        self.card.activate()
 
     def set_side_layout(self, side):
         """Maximised: larger text with room for the album, and the window buttons in the screen's corner."""
         if side == self.side:
             return
+        if side and self.placed != "beside":
+            self.place("beside")
         self.side = side
-        rows = self.rows
         self.window_buttons.setParent(None)
         self.title.lines, self.artist.lines, self.cover_status.lines = (3, 2, 2) if side else (2, 1, 1)
         if side:
@@ -2017,8 +2341,7 @@ class Flyout(QWidget):
             self.top.setStretchFactor(self.info_holder, 1)
             self.info_holder.setMinimumWidth(0)
             self.info_holder.setMaximumWidth(16777215)
-        for row_widget in rows:
-            row_widget.show()
+        self.show_parts()
         self.progress_row.setVisible(self.info.get("length", 0) > 0)
         self.refresh_effects(force=True)
         self.window_buttons.show()
@@ -2039,7 +2362,18 @@ class Flyout(QWidget):
         painter.setClipPath(path)
         # Solid when maximised, so the desktop doesn't show through; see-through as a small card.
         painter.fillRect(self.rect(), QColor(18, 18, 23, 255 if self.isMaximized() else 107))
-        if self.backdrop is not None:
+        picture = self.cover.pixmap if self.placed == "overlay" else None
+        if picture is not None and not picture.isNull():
+            side = max(self.width(), self.height())
+            painter.drawPixmap((self.width() - side) // 2, (self.height() - side) // 2, self.cover.scaled_pixmap(side))
+            # Darker behind the controls, so they can be read on any picture.
+            start = max(0.05, self.title.mapTo(self, QPoint(0, 0)).y() / max(1, self.height()))
+            dark = QLinearGradient(0, 0, 0, self.height())
+            for where, strength in ((0, 120), (min(0.12, start / 2), 0 if start > 0.35 else 90),
+                                    (max(0.0, start - 0.12), 20 if start > 0.35 else 110), (start, 165), (1, 215)):
+                dark.setColorAt(where, QColor(10, 10, 14, strength))
+            painter.fillRect(self.rect(), dark)
+        elif self.backdrop is not None:
             painter.setOpacity(0.5)
             fit = max(self.width() / self.backdrop.width(), self.height() / self.backdrop.height())
             w, h = self.backdrop.width() * fit, self.backdrop.height() * fit
@@ -2070,6 +2404,8 @@ class Flyout(QWidget):
         return edges
 
     def on_cover(self, pos):
+        if self.cover.isHidden():
+            return False  # overlay: the picture is the background, so dragging it moves the card
         rect = self.cover.cover_rect().translated(self.cover.mapTo(self, QPoint(0, 0)))
         return rect.contains(pos)
 
@@ -2145,6 +2481,11 @@ class Flyout(QWidget):
             self.max_button.setText(GLYPH["restore" if maximized else "max"])
             self.max_button.setToolTip("Restore" if maximized else "Maximise")
             self.set_side_layout(maximized)
+            if not maximized and not self.isMinimized() and (self.new_size or self.placed != self.placement()):
+                self.place(self.placement())
+                if self.new_size:
+                    self.new_size = False
+                    QTimer.singleShot(0, self.use_smallest)
             self.set_topmost(not maximized)
             self.update()
 
@@ -2170,7 +2511,7 @@ class Flyout(QWidget):
             if any(s.availableGeometry().intersects(QRect(sx, sy, max(sw, 80), max(sh, 80)))
                    for s in QGuiApplication.screens()):
                 x, y = sx, sy
-                if str(self.settings.value("card_layout")) == CARD_LAYOUT:
+                if str(self.settings.value("card_layout")) == self.layout_name:
                     w, h = max(w, sw), max(h, sh)
                 if (w, h) != (sw, sh):  # another shape than last time: don't let it hang off the screen
                     at = QGuiApplication.screenAt(QPoint(sx + sw // 2, sy + sh // 2)) or QGuiApplication.primaryScreen()
@@ -2179,7 +2520,7 @@ class Flyout(QWidget):
                     y = max(area.y(), min(y, area.bottom() + 1 - h))
         except (TypeError, ValueError):
             pass
-        self.settings.setValue("card_layout", CARD_LAYOUT)
+        self.settings.setValue("card_layout", self.layout_name)
         self.setGeometry(x, y, w, h)
 
     def present(self):
@@ -2320,15 +2661,15 @@ class Flyout(QWidget):
         """Bass / treble / loudness / surround only work once Equalizer APO is installed;
         checked every few seconds, so they switch on by themselves after installing it."""
         available = self.effects.available()
-        if available == getattr(self, "effects_available", None) and not force:
+        if available == self.effects_available and not force:
             return
-        newly = available and getattr(self, "effects_available", None) is False
+        newly = available and self.effects_available is False
+        changed = available != (self.effects_available is not False)
         self.effects_available = available
-        for widget in self.tone_widgets:
-            widget.setVisible(available)
-        self.eq_notice.setVisible(not available)
-        self.sound_row.setVisible(available)
+        self.show_parts()
         self.update_sound_chips()
+        if changed:  # other controls are showing now, so the card needs another size
+            self.update_base()
         if newly:
             self.save_effects()
 
@@ -2338,7 +2679,7 @@ class Flyout(QWidget):
         if not self.effects.apply() and self.effects.error and tray:
             tray.showMessage(APP_NAME, self.effects.error, QSystemTrayIcon.Warning)
 
-    def pick_from(self, chip, labels, tips, current, choose):
+    def pick_from(self, chip, labels, tips, current, choose, where=None):
         """A small drop-down menu under a chip, one tick for the current choice."""
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -2352,9 +2693,9 @@ class Flyout(QWidget):
             action = menu.addAction(text)
             action.setCheckable(True)
             action.setChecked(key == current)
-            action.setToolTip(tips[key])
+            action.setToolTip(tips.get(key, text))
             action.triggered.connect(lambda _checked=False, k=key: choose(k))
-        menu.exec(chip.mapToGlobal(QPoint(0, chip.height() + self.px(4))))
+        menu.exec(where or chip.mapToGlobal(QPoint(0, chip.height() + self.px(4))))
         self.update_sound_chips()  # (a chip that is a toggle flips when clicked; put it right)
 
     def update_sound_chips(self):
@@ -2571,6 +2912,19 @@ def main():
             action.setActionGroup(group)
             action.setChecked(limit == match_limit)
             action.triggered.connect(lambda _on, value=limit: set_limit(value))
+        layout_menu = menu.addMenu("Layout (or right-click the card)")
+        layout_group = QActionGroup(layout_menu)
+        for key, text in LAYOUTS:
+            action = layout_menu.addAction(text)
+            action.setCheckable(True)
+            action.setActionGroup(layout_group)
+            action.setData(key)
+            action.triggered.connect(lambda _on, value=key: (flyout.set_layout(value), flyout.present()))
+
+        def tick_layout():
+            for action in layout_menu.actions():
+                action.setChecked(action.data() == flyout.layout_name)
+        layout_menu.aboutToShow.connect(tick_layout)
         menu.addAction(native_action)
         menu.addSeparator()
         # The date of this file, written the same way as in the Music Flyout Launcher.
