@@ -1977,8 +1977,8 @@ class Flyout(QWidget):
         QTimer.singleShot(0, self.fit_cover)
 
     def fitting_scale(self):
-        # Maximised, the song's text is larger and has more lines, so the column is taller.
-        height = self.base_height * (1.22 if self.side else 1)
+        # Maximised, the column is kept well below the height it could fill: the cover is what should be big.
+        height = self.base_height * (1.7 if self.side else 1)
         scale = max(1.0, min(self.width() / self.base_width, self.height() / height, MAX_TEXT_SCALE))
         return math.floor(scale * 20) / 20
 
