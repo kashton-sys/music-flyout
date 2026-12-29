@@ -55,8 +55,9 @@ APP_NAME = "Music Flyout for Windows"
 # app's original id, so updates replace the existing install and keep its settings.
 DEMO = "--demo" in sys.argv
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "NowPlayingFlyout")
-BASE_WIDTH = 400
+COLUMN_WIDTH = 330  # everything beside the cover
 ART_SIZE = 180
+CARD_LAYOUT = "beside"  # a size saved with another arrangement is not used
 MAX_TEXT_SCALE = 2.2
 EDGE = 8
 MARGIN = 24
@@ -1663,11 +1664,14 @@ class Flyout(QWidget):
         self.cover_share = float(self.settings.value("cover_share", 1.0))
         self.build()
         self.apply_scale(1.0, force=True)
+        self.base_width = COLUMN_WIDTH + 400  # until measured
         self.base_height = self.measure_base_height()  # with the volume bars, so they always have room
         for widget in self.volume_widgets + (self.meter,):
             widget.hide()
         self.sync_volume()
-        self.setMinimumSize(BASE_WIDTH, self.base_height)
+        # Wide enough for a cover as tall as the card, with the column beside it.
+        self.base_width = self.base_height + self.top.spacing() + COLUMN_WIDTH
+        self.setMinimumSize(self.base_width, self.base_height)
         self.restore_geometry()
         media.state.connect(self.on_state)
         media.cover.connect(self.on_cover_image)
@@ -1698,12 +1702,14 @@ class Flyout(QWidget):
 
         self.info_box = QVBoxLayout()
         self.info_box.setSpacing(2)
+        self.header = QHBoxLayout()  # where the cover came from, and the window buttons
+        self.info_box.addLayout(self.header)
         self.info_box.addStretch(1)
-        self.cover_status = TextLabel("small", 2)  # above the song: where the cover came from
-        self.info_box.addWidget(self.cover_status)
-        self.title = TextLabel("title", 3)
+        self.cover_status = TextLabel("small", 1)
+        self.header.addWidget(self.cover_status, 1)
+        self.title = TextLabel("title", 2)
         self.title.set_full_text("Nothing playing")
-        self.artist = TextLabel("artist", 2)
+        self.artist = TextLabel("artist", 1)
         self.album = TextLabel("album", 2)
         self.album.hide()
         for widget in (self.title, self.artist, self.album):
@@ -1716,6 +1722,8 @@ class Flyout(QWidget):
             self.controls.addWidget(widget)
         self.controls.addStretch(1)
         self.info_box.addLayout(self.controls)
+        self.rows_box = QVBoxLayout()  # timeline, sliders and chips, filled in below
+        self.info_box.addLayout(self.rows_box)
         self.info_box.addStretch(1)
         self.info_holder = QWidget()
         self.info_holder.setMouseTracking(True)
@@ -1732,7 +1740,7 @@ class Flyout(QWidget):
         self.close_button = button("window", GLYPH["close"], "Close", self.hide)
         for widget in (self.min_button, self.max_button, self.close_button):
             row.addWidget(widget)
-        self.info_box.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)  # above the song, so the cover gets the width
+        self.header.addWidget(self.window_buttons, 0, Qt.AlignTop)
 
         self.progress_row = QWidget()
         progress = QHBoxLayout(self.progress_row)
@@ -1827,7 +1835,7 @@ class Flyout(QWidget):
         self.rows = (self.progress_row, self.mixer, self.sound_row, self.chips_row)
         for row_widget in self.rows:
             row_widget.setMouseTracking(True)
-            self.card.addWidget(row_widget)
+            self.rows_box.addWidget(row_widget)
 
         for slider in (self.seek, self.volume):
             slider.setFocusPolicy(Qt.NoFocus)
@@ -1853,15 +1861,14 @@ class Flyout(QWidget):
         return name_label, slider, value_label
 
     def measure_base_height(self):
-        """Card height at normal size, leaving room for a 3-line title and 2-line artist."""
+        """Card height at normal size: the column beside the cover, with a 2-line title."""
         for widget in (self.title, self.artist, self.cover_status) + self.rows:
             widget.ensurePolished()
-        info = (3 * self.title.fontMetrics().lineSpacing() + 2 * self.artist.fontMetrics().lineSpacing()
-                + 2 * self.cover_status.fontMetrics().lineSpacing() + self.px(22)
-                + 6 + 4 * self.info_box.spacing() + self.px(42) + self.controls.spacing())
-        top = max(self.cover.height(), info)
-        rows = sum(w.sizeHint().height() for w in self.rows)
-        return top + rows + len(self.rows) * self.card.spacing() + 2 * self.px(16) + 4
+        header = max(self.px(22), self.cover_status.fontMetrics().lineSpacing() + 2)
+        song = 2 * self.title.fontMetrics().lineSpacing() + self.artist.fontMetrics().lineSpacing() + 4
+        rows = sum(w.sizeHint().height() for w in self.rows) + (len(self.rows) - 1) * self.rows_box.spacing()
+        gaps = 7 * self.info_box.spacing() + self.px(8)
+        return header + song + self.px(42) + rows + gaps + 2 * self.px(16) + 4
 
     # ---- size and style ----------------------------------------------------
     def px(self, value):
@@ -1875,6 +1882,8 @@ class Flyout(QWidget):
         pad = px(16)
         self.card.setContentsMargins(pad, pad + (px(6) if self.side else 0), pad, pad)
         self.card.setSpacing(px(10))
+        self.rows_box.setContentsMargins(0, px(8), 0, 0)
+        self.rows_box.setSpacing(px(7))
         self.top.setSpacing(px(16))
         self.controls.setSpacing(px(8))
         self.progress_row.layout().setSpacing(px(10))
@@ -1952,29 +1961,26 @@ class Flyout(QWidget):
                 margin: -{(seek_knob - bar) // 2}px 0; border-radius: {seek_knob // 2}px; }}
         """)
 
-    def rows_height(self):
-        shown = [w for w in self.rows if w.isVisible()]
-        return sum(w.sizeHint().height() for w in shown) + self.card.spacing() * len(shown)
-
     def cover_room(self):
         pad = self.px(16)
         if self.side:
             room = min(self.height() - 2 * pad - self.window_buttons.sizeHint().height() - self.px(6),
                        int(self.width() * 0.62))
         else:
-            # Leave the title and the buttons above and under it their room,
-            # so the cover never ends up underneath the text.
-            beside = self.top.spacing() + self.px(150)
-            room = min(self.height() - 2 * pad - self.rows_height(), self.width() - 2 * pad - beside)
+            # As tall as the card, as long as the column beside it keeps its room.
+            room = min(self.height() - 2 * pad, self.width() - 2 * pad - self.top.spacing() - self.px(COLUMN_WIDTH))
         return max(self.px(ART_SIZE), int((room - 4) / 1.07))  # leave the shadow margin free
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        scale = max(1.0, min(self.width() / BASE_WIDTH, self.height() / self.base_height, MAX_TEXT_SCALE))
-        scale = math.floor(scale * 20) / 20
-        if scale != self.scale:
-            self.apply_scale(scale)
+        self.apply_scale(self.fitting_scale())
         QTimer.singleShot(0, self.fit_cover)
+
+    def fitting_scale(self):
+        # Maximised, the song's text is larger and has more lines, so the column is taller.
+        height = self.base_height * (1.22 if self.side else 1)
+        scale = max(1.0, min(self.width() / self.base_width, self.height() / height, MAX_TEXT_SCALE))
+        return math.floor(scale * 20) / 20
 
     def fit_cover(self):
         if self.cover_drag:
@@ -1988,19 +1994,15 @@ class Flyout(QWidget):
             self.info_holder.setFixedWidth(max(self.px(220), min(self.px(340), free)))
 
     def set_side_layout(self, side):
-        """Maximised: timeline, volume and buttons go beside the cover so it can use the full height."""
+        """Maximised: larger text with room for the album, and the window buttons in the screen's corner."""
         if side == self.side:
             return
         self.side = side
         rows = self.rows
-        for row_widget in rows:
-            row_widget.setParent(None)
         self.window_buttons.setParent(None)
+        self.title.lines, self.artist.lines, self.cover_status.lines = (3, 2, 2) if side else (2, 1, 1)
         if side:
-            self.info_box.removeItem(self.info_box.itemAt(self.info_box.count() - 1))  # bottom stretch
-            for row_widget in rows:
-                self.info_box.addWidget(row_widget)
-            self.info_box.addStretch(1)
+            self.info_box.insertWidget(2, self.cover_status)  # right above the title
             self.card.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)
             self.top.insertStretch(0, 1)
             self.top.addStretch(1)
@@ -2008,19 +2010,18 @@ class Flyout(QWidget):
         else:
             self.top.removeItem(self.top.itemAt(self.top.count() - 1))
             self.top.removeItem(self.top.itemAt(0))
-            self.info_box.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)
+            self.header.addWidget(self.cover_status, 1)
+            self.header.addWidget(self.window_buttons, 0, Qt.AlignTop)
             self.top.setStretchFactor(self.info_holder, 1)
             self.info_holder.setMinimumWidth(0)
             self.info_holder.setMaximumWidth(16777215)
-            for row_widget in rows:
-                self.card.addWidget(row_widget)
         for row_widget in rows:
             row_widget.show()
         self.progress_row.setVisible(self.info.get("length", 0) > 0)
         self.refresh_effects(force=True)
         self.window_buttons.show()
         self.update_album()
-        self.apply_scale(self.scale, force=True)
+        self.apply_scale(self.fitting_scale(), force=True)
         QTimer.singleShot(0, self.fit_cover)
 
     # ---- painting ------------------------------------------------------------
@@ -2160,17 +2161,22 @@ class Flyout(QWidget):
     def restore_geometry(self):
         saved = self.settings.value("geometry")
         screen = QGuiApplication.primaryScreen().availableGeometry()
-        x, y, w, h = screen.x() + MARGIN, screen.y() + MARGIN, BASE_WIDTH, self.base_height
+        x, y, w, h = screen.x() + MARGIN, screen.y() + MARGIN, self.base_width, self.base_height
         try:
             sx, sy, sw, sh = (int(v) for v in saved)
             if any(s.availableGeometry().intersects(QRect(sx, sy, max(sw, 80), max(sh, 80)))
                    for s in QGuiApplication.screens()):
-                x, y, w, h = sx, sy, max(w, sw), max(h, sh)
-                if h > sh:  # the card needs more height than before: don't let it hang off the screen
+                x, y = sx, sy
+                if str(self.settings.value("card_layout")) == CARD_LAYOUT:
+                    w, h = max(w, sw), max(h, sh)
+                if (w, h) != (sw, sh):  # another shape than last time: don't let it hang off the screen
                     at = QGuiApplication.screenAt(QPoint(sx + sw // 2, sy + sh // 2)) or QGuiApplication.primaryScreen()
-                    y = max(at.availableGeometry().y(), min(y, at.availableGeometry().bottom() + 1 - h))
+                    area = at.availableGeometry()
+                    x = max(area.x(), min(x, area.right() + 1 - w))
+                    y = max(area.y(), min(y, area.bottom() + 1 - h))
         except (TypeError, ValueError):
             pass
+        self.settings.setValue("card_layout", CARD_LAYOUT)
         self.setGeometry(x, y, w, h)
 
     def present(self):
