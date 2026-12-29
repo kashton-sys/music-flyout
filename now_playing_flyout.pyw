@@ -56,7 +56,7 @@ APP_NAME = "Music Flyout for Windows"
 DEMO = "--demo" in sys.argv
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "NowPlayingFlyout")
 BASE_WIDTH = 400
-ART_SIZE = 132
+ART_SIZE = 180
 MAX_TEXT_SCALE = 2.2
 EDGE = 8
 MARGIN = 24
@@ -78,6 +78,7 @@ CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level ba
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
 COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
+COVER_SEARCH_TRIES = (5, 10, 20, 40)  # failed tries after which the picture is searched for online instead
 HD_RETRY_SECONDS = (5, 15, 30, 60)  # after pressing the reload button: waits between searches for a sharp cover
 EQ_FILE = "nowplayingflyout.txt"
 EQ_URL = "https://sourceforge.net/projects/equalizerapo/"
@@ -241,14 +242,41 @@ class Media(QObject):
                 if self.hd_covers:
                     await self.search_hd(key, trim_spotify(image, app))
                 return
+            if key in self.hd_cache and self.has_song:  # found online earlier
+                self.show_found(self.hd_cache[key])
+                return
             if tries == 1:
                 log("picture for", key[0], "did not load, retrying:", problem)
                 if not self.keep_checking:
                     self.cover.emit(b"")  # don't leave the previous song's picture up
             if self.has_song:
                 self.cover_note.emit("No picture yet, still checking (try %d)" % tries)
+                if tries in COVER_SEARCH_TRIES and self.hd_covers and key[1] and await self.search_missing(key):
+                    return
             # Quick at first, then every 10 seconds for as long as the song is on.
             await asyncio.sleep(COVER_RETRY_SECONDS[min(tries, len(COVER_RETRY_SECONDS)) - 1])
+
+    def show_found(self, data):
+        self.cover.emit(data)
+        self.cover_note.emit("Found on " + COVER_SOURCES.get(hash(data), "the internet"))
+
+    async def search_missing(self, key):
+        """Some songs never get a picture from the player (Spotify does this now and then):
+        look it up by name instead. True once a picture is showing."""
+        self.cover_note.emit("The player has no picture, still checking online")
+        self.hd_searching = key
+        try:
+            data = await self.loop.run_in_executor(None, find_missing_cover, *key)
+        finally:
+            if self.hd_searching == key:
+                self.hd_searching = None
+        if not data or self.art_key != key or self.stopping:
+            return False
+        if len(self.hd_cache) >= 20:
+            self.hd_cache.clear()
+        self.hd_cache[key] = data
+        self.show_found(data)
+        return True
 
     async def search_hd(self, key, original):
         """Search once, or a few more times if the reload button was pressed."""
@@ -539,7 +567,10 @@ def find_youtube_cover(title, artist, original):
                 channels[ids[1]] = json.loads('"%s"' % owner[1])
         for video, name in found[:15]:
             name = json.loads('"%s"' % name)
-            channel = channels.get(video, "").replace(" - Topic", "")
+            channel = channels.get(video, "")
+            if original.isNull() and not (channel.endswith(" - Topic") and same_name(name, title)):
+                continue  # nothing to compare with: trust only YouTube's own album uploads
+            channel = channel.replace(" - Topic", "")
             credited = same_artist(channel, artist) or (first_artist(artist) or "\0") in simplify(name)
             if simplify(title) not in simplify(name) or not credited:
                 continue
@@ -547,7 +578,7 @@ def find_youtube_cover(title, artist, original):
                 art = square_art(fetch("https://i.ytimg.com/vi/%s/maxresdefault.jpg" % video))
             except OSError:
                 continue  # this video has no large thumbnail
-            if art and same_picture(art, original):
+            if art and (original.isNull() or same_picture(art, original)):
                 return art
     except Exception as error:
         log("YouTube cover lookup failed:", type(error).__name__, error)
@@ -577,6 +608,86 @@ def find_hd_cover(title, artist, album, original):
             break
     log("cover for", title, "is", best_width, "px wide" if best else "(none found)")
     return best
+
+
+def same_name(a, b):
+    """Stricter than roughly_same: the whole name has to match."""
+    return (simplify(a) or (a or "").strip().lower()) == (simplify(b) or (b or "").strip().lower())
+
+
+def same_album(a, b):
+    """same_name, or one half of a two-language name like "\u84ec\u83b1\u4eba\u5f62 ~ Dolls in Pseudo Paradise"."""
+    import re
+
+    def names(text):
+        halves = [simplify(part) for part in re.split("[~\uff5e\u301c]", text or "")]
+        return {simplify(text)} | {half for half in halves if len(half) >= 8}  # short halves say too little
+
+    return same_name(a, b) or bool((names(a) & names(b)) - {""})
+
+
+def find_missing_cover(title, artist, album):
+    """A cover for a song whose player gives no picture. There is nothing to compare the result
+    with, so names must match exactly: the album first, then the song by itself."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    def fetch(url, **query):
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        agent = {"User-Agent": "NowPlayingFlyout/1.0 (personal media card)"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=agent), timeout=15) as response:
+            return response.read()
+
+    def apple(entity, field, wanted, same):
+        for store in ("US", "JP"):
+            found = json.loads(fetch("https://itunes.apple.com/search", term=artist + " " + wanted, entity=entity,
+                                     media="music", limit=25, country=store)).get("results", [])
+            for item in found:
+                if (same(item.get(field), wanted) and same_artist(item.get("artistName"), artist)
+                        and item.get("artworkUrl100")):
+                    yield item["artworkUrl100"].replace("100x100bb", "1500x1500bb")
+
+    def deezer(kind, wanted, same):
+        found = json.loads(fetch("https://api.deezer.com/search/" + kind, q=artist + " " + wanted, limit=15))
+        for item in found.get("data", []):
+            url = (item if kind == "album" else item.get("album", {})).get("cover_xl")
+            if url and same(item.get("title"), wanted) and same_artist(item.get("artist", {}).get("name"), artist):
+                yield url
+
+    def musicbrainz():
+        query = 'release:"%s"' % album.replace('"', " ")
+        found = json.loads(fetch("https://musicbrainz.org/ws/2/release/", query=query, fmt="json", limit=25))
+        matching = [r["id"] for r in found.get("releases", []) if same_album(r.get("title"), album) and same_artist(
+            ", ".join(c.get("name", "") for c in r.get("artist-credit") or []), artist)]
+        for release in matching[:4]:
+            yield "https://coverartarchive.org/release/%s/front" % release
+
+    def youtube():
+        return find_youtube_cover(title, artist, QImage())
+
+    searches = []
+    if album:
+        searches += [("apple", lambda: apple("album", "collectionName", album, same_album)),
+                     ("deezer", lambda: deezer("album", album, same_album)), ("musicbrainz", musicbrainz)]
+    searches += [("youtube", None), ("apple", lambda: apple("song", "trackName", title, same_name)),
+                 ("deezer", lambda: deezer("track", title, same_name))]
+    for source, search in searches:
+        try:
+            for url in [None] if search is None else search():
+                try:
+                    data = youtube() if url is None else fetch(url)
+                except OSError:
+                    continue  # this one has no picture
+                if data and not QImage.fromData(data).isNull():
+                    COVER_SOURCES[hash(data)] = SOURCE_NAMES[source]
+                    log("the player has no picture for", title, "- found one on", SOURCE_NAMES[source])
+                    return data
+        except Exception as error:
+            log(source, "search for a missing picture failed:", type(error).__name__, error)
+    log("the player has no picture for", title, "- and none was found online")
+    return b""
 
 
 class DemoMedia(QObject):
@@ -1621,7 +1732,7 @@ class Flyout(QWidget):
         self.close_button = button("window", GLYPH["close"], "Close", self.hide)
         for widget in (self.min_button, self.max_button, self.close_button):
             row.addWidget(widget)
-        self.top.addWidget(self.window_buttons, 0, Qt.AlignTop)
+        self.info_box.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)  # above the song, so the cover gets the width
 
         self.progress_row = QWidget()
         progress = QHBoxLayout(self.progress_row)
@@ -1743,10 +1854,11 @@ class Flyout(QWidget):
 
     def measure_base_height(self):
         """Card height at normal size, leaving room for a 3-line title and 2-line artist."""
-        for widget in (self.title, self.artist) + self.rows:
+        for widget in (self.title, self.artist, self.cover_status) + self.rows:
             widget.ensurePolished()
         info = (3 * self.title.fontMetrics().lineSpacing() + 2 * self.artist.fontMetrics().lineSpacing()
-                + 4 + 2 * self.info_box.spacing() + self.px(42) + self.controls.spacing())
+                + 2 * self.cover_status.fontMetrics().lineSpacing() + self.px(22)
+                + 6 + 4 * self.info_box.spacing() + self.px(42) + self.controls.spacing())
         top = max(self.cover.height(), info)
         rows = sum(w.sizeHint().height() for w in self.rows)
         return top + rows + len(self.rows) * self.card.spacing() + 2 * self.px(16) + 4
@@ -1762,7 +1874,7 @@ class Flyout(QWidget):
         px = self.px
         pad = px(16)
         self.card.setContentsMargins(pad, pad + (px(6) if self.side else 0), pad, pad)
-        self.card.setSpacing(px(12))
+        self.card.setSpacing(px(10))
         self.top.setSpacing(px(16))
         self.controls.setSpacing(px(8))
         self.progress_row.layout().setSpacing(px(10))
@@ -1850,11 +1962,10 @@ class Flyout(QWidget):
             room = min(self.height() - 2 * pad - self.window_buttons.sizeHint().height() - self.px(6),
                        int(self.width() * 0.62))
         else:
-            # Leave the title, the buttons under it and the corner buttons their room,
+            # Leave the title and the buttons above and under it their room,
             # so the cover never ends up underneath the text.
-            beside = 2 * self.top.spacing() + self.window_buttons.sizeHint().width() + self.px(140)
-            room = min(self.height() - 2 * pad - self.rows_height(), int(self.width() * 0.5),
-                       self.width() - 2 * pad - beside)
+            beside = self.top.spacing() + self.px(150)
+            room = min(self.height() - 2 * pad - self.rows_height(), self.width() - 2 * pad - beside)
         return max(self.px(ART_SIZE), int((room - 4) / 1.07))  # leave the shadow margin free
 
     def resizeEvent(self, event):
@@ -1897,7 +2008,7 @@ class Flyout(QWidget):
         else:
             self.top.removeItem(self.top.itemAt(self.top.count() - 1))
             self.top.removeItem(self.top.itemAt(0))
-            self.top.addWidget(self.window_buttons, 0, Qt.AlignTop)
+            self.info_box.insertWidget(0, self.window_buttons, 0, Qt.AlignRight)
             self.top.setStretchFactor(self.info_holder, 1)
             self.info_holder.setMinimumWidth(0)
             self.info_holder.setMaximumWidth(16777215)
@@ -2055,6 +2166,9 @@ class Flyout(QWidget):
             if any(s.availableGeometry().intersects(QRect(sx, sy, max(sw, 80), max(sh, 80)))
                    for s in QGuiApplication.screens()):
                 x, y, w, h = sx, sy, max(w, sw), max(h, sh)
+                if h > sh:  # the card needs more height than before: don't let it hang off the screen
+                    at = QGuiApplication.screenAt(QPoint(sx + sw // 2, sy + sh // 2)) or QGuiApplication.primaryScreen()
+                    y = max(at.availableGeometry().y(), min(y, at.availableGeometry().bottom() + 1 - h))
         except (TypeError, ValueError):
             pass
         self.setGeometry(x, y, w, h)
