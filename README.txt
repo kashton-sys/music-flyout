@@ -63,10 +63,10 @@ SOUND EXTRAS
     The white handle on the level bar sets how loud the sound may get at most
     (-12 to 0 dB, default -1 dB; double-click the bar to reset). The red-tinted
     part above it is what the limiter holds back.
-  - Click protection: listens to the song before your boosts are added. If they
-    would push it too far over the top, it turns just that song down, and
-    remembers how much. The amber handle on the level bar is the limit the app
-    made for this song, the white one is yours; yours never moves by itself.
+  - Click protection: listens to the song before your boosts are added. Where
+    they would push it too far over the top it turns the sound down, and back up
+    when the song gets quieter. The amber handle on the level bar is the app's
+    own limit, moving along with the song; the white one is yours and stays put.
     Switch it on or off with the Auto button under the level bar, or by
     right-clicking the card. It can not remove clicks that are part of
     the recording. Needs Equalizer APO and a Windows 10 from 2020 or newer.

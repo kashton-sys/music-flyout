@@ -92,8 +92,10 @@ LIMITER_CEILING_DB = -1.0      # default for the loudest the limiter lets the so
 CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level bar can go
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
-GUARD_ALLOWED_DB = 6   # click protection: the limiter may hold back this much (it does that cleanly) before a song is turned down
+GUARD_ALLOWED_DB = 3   # click protection: the limiter may hold back this much (it does that cleanly) before a song is turned down
 GUARD_MOST_DB = 12     # and the most a song is ever turned down
+GUARD_WINDOW = 12       # seconds of the song it goes by
+GUARD_DOWN_WAIT, GUARD_UP_WAIT = 4, 6  # seconds between two changes
 GUARD_CEILING_DB = -2.0  # a song that is turned down also gets this much room at the top
 COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
 COVER_SEARCH_TRIES = (5, 10, 20, 40)  # failed tries after which the picture is searched for online instead
@@ -932,6 +934,7 @@ class BoostGuess:
         high = max(0, treble) + max(0, loudness / 2) + (1.5 if surround else 0)
         self.high = 0.13 * (10 ** (high / 20) - 1)
         self.side = 0.15 if surround else 0.0
+        self.busy = False  # was there plenty of treble in the last bit? (that hides a tick)
 
     def peak(self, sound, skip=0):
         """sound: floats, left and right in turn. Leaves out the first `skip` steps
@@ -942,6 +945,9 @@ class BoostGuess:
         side = array.array("f", map(operator.sub, left, right))
         edges = array.array("f", map(operator.sub, mid[1:], mid))
         edges.append(0.0)
+        size = len(edges) // 5
+        hits = sorted(max(edges[i * size:(i + 1) * size]) for i in range(5))
+        self.busy = hits[2] * (1 + self.high / 0.13) > 0.065  # about -26 dB, most of the time
         total = list(itertools.accumulate(mid, initial=0.0))[::step]
         filters = [(f, [0.0, 0.0]) for f in self.filters]
         for i in range(len(mid) // step):
@@ -1051,22 +1057,20 @@ def open_listener():
 
 
 class ClickGuard:
-    """Decides how far the playing song has to be turned down so the boosts don't push
-    it over the top. Saving new sound settings can itself tick, so it does that rarely:
-    down as soon as a song needs it, up again at most once per song, and a song it
-    has met before gets the right amount at its start."""
+    """Follows the playing song and decides how far it has to be turned down so the
+    boosts don't push it over the top: down soon when it gets louder, up again step
+    by step when it gets quieter. Saving new sound settings can itself make a faint
+    tick, so it waits a few seconds between changes and picks a busy moment."""
 
     def __init__(self, effects, on=True):
         self.effects, self.on = effects, on
         self.problem = ""
-        self.known = {}      # song and sound settings -> what it needed
         self.song = None
         self.used = None     # the sound settings the readings are for
-        self.readings = []   # the song's highest peaks so far, in dB
-        self.heard = 0       # how many bits of the song were measured
-        self.raised = self.lowered = False
+        self.readings = []   # the last seconds of the song: (when, how high it peaks in dB)
         self.changed_at = -99.0
-        self.fresh = []      # peaks from the listening thread: (settings, song, peak)
+        self.wanted_since = None  # since when another setting is needed, while waiting for a busy moment
+        self.fresh = []      # from the listening thread: (settings, song, peak, busy)
         self.thread = None
 
     # ---- listening (its own thread) ------------------------------------------
@@ -1108,8 +1112,8 @@ class ClickGuard:
                 if whole and len(sound) >= piece:
                     bit = array.array("f", sound[:piece])
                     if max(bit) > 0.02:
-                        self.fresh.append((setup, song, guess.peak(bit, 100)))
-                time.sleep(0.5 if self.heard < 40 else 1.5)  # a piece now and then is enough, and saves work
+                        self.fresh.append((setup, song, guess.peak(bit, 100), guess.busy))
+                time.sleep(0.5)  # a piece now and then is enough, and saves work
         except Exception as error:
             if read is None:  # (otherwise it was working: the card starts it again)
                 self.problem = "Windows doesn't let it listen on this PC"
@@ -1130,46 +1134,48 @@ class ClickGuard:
             self.begin()
 
     def begin(self):
-        self.readings, self.heard, self.raised, self.lowered = [], 0, False, False
+        self.readings, self.wanted_since = [], None
 
     def highest(self):
-        """How high this song peaks with the boosts, in dB. The very highest reading is left out: one odd peak isn't the song."""
-        return self.readings[1] if len(self.readings) > 1 else -99.0
+        """How high the last seconds peak with the boosts, in dB. The very highest reading
+        is left out: one odd peak isn't the song."""
+        highs = sorted((high for _when, high in self.readings), reverse=True)
+        return highs[1] if len(highs) > 1 else None
 
     def decide(self, now):
         """The turning-down that should be used from now on, in whole dB."""
         current = self.effects.ease
+        fresh, self.fresh = self.fresh, []
         if not self.useful():
-            self.fresh.clear()
             return 0
         if self.setup() != self.used:
             self.used = self.setup()
             self.begin()
-        fresh, self.fresh = self.fresh, []
-        for setup, song, peak in fresh:
+        busy = False
+        for setup, song, peak, treble in fresh:
             if setup == self.used and song == self.song and peak > 0:
-                self.readings = sorted(self.readings + [20 * math.log10(peak)], reverse=True)[:2]
-                self.heard += 1
-        if self.song is None and self.heard >= 120:
-            self.begin()  # no song to go by (a game, a call): start over now and then
-        key = (self.song, self.used)
-        met = self.song is not None and key in self.known
-        highest = max(self.highest(), self.known[key] if met else -99.0)
-        need = max(0, min(GUARD_MOST_DB, math.ceil(highest - self.effects.room())))
-        if self.song is not None and self.heard >= 8:
-            if len(self.known) > 500:
-                self.known.clear()
-            self.known[key] = highest
-        if need > current and (met or self.heard >= 4) and now - self.changed_at > 6:
-            if self.lowered:  # a second time in one song: a little extra, so there is no third
-                need = min(GUARD_MOST_DB, need + 1)
-            self.lowered, self.changed_at = True, now
-            return need
-        # Turned down more than this song needs: up again, once, when that is clear.
-        if current - need >= 2 and (self.heard >= 25 or (met and self.heard < 8)) and not self.raised:
-            self.raised, self.changed_at = True, now
-            return need
-        return current
+                self.readings.append((now, 20 * math.log10(peak)))
+                busy = treble
+        self.readings = [r for r in self.readings if now - r[0] <= GUARD_WINDOW]
+        highest = self.highest()
+        if not fresh or highest is None:
+            return current  # nothing new to go by (paused, or a new song that has just begun)
+        over = highest - self.effects.room()
+        need = max(0, min(GUARD_MOST_DB, math.ceil(over)))
+        if need > current:
+            wait, patience, target = GUARD_DOWN_WAIT, 2, need
+        elif current and (need == 0 or over < current - 1.5) and need < current \
+                and now - self.readings[0][0] > GUARD_WINDOW / 2:
+            wait, patience, target = GUARD_UP_WAIT, 8, max(need, current - (2 if busy else 3))
+        else:
+            self.wanted_since = None
+            return current
+        if self.wanted_since is None:
+            self.wanted_since = now
+        if now - self.changed_at < wait or not (busy or now - self.wanted_since > patience):
+            return current
+        self.changed_at, self.wanted_since = now, None
+        return target
 
 
 # ---- keep-awake tone -------------------------------------------------------
@@ -1874,6 +1880,7 @@ class LevelMeter(QWidget):
         self.owner = owner
         self.level = self.hold = 0.0
         self.hold_until = 0.0
+        self.app_limit = None  # where the amber handle is drawn, on its way to the app's limit
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.refresh_tip()
@@ -1890,7 +1897,7 @@ class LevelMeter(QWidget):
 
     def refresh_tip(self):
         ease = self.owner.effects.ease
-        eased = "Click protection: this song is turned down %d dB. " % ease if ease else ""
+        eased = "Click protection: turned down %d dB right now. " % ease if ease else ""
         if ease and self.owner.effects.limiter_ready():
             eased += "The amber handle is the app's own limit. "
         if self.owner.effects.limiter_ready():
@@ -1925,7 +1932,16 @@ class LevelMeter(QWidget):
             self.owner.set_ceiling(LIMITER_CEILING_DB)
         event.accept()
 
+    def app_target(self):
+        effects = self.owner.effects
+        return effects.eased_ceiling() if self.adjustable() else float(-effects.ease)
+
     def set_peak(self, peak):
+        limit = self.app_target()
+        if self.app_limit is None or abs(limit - self.app_limit) < 0.05:
+            self.app_limit = limit
+        else:
+            self.app_limit += (limit - self.app_limit) * 0.12
         target = 0.0
         if peak and peak > 0:
             target = max(0.0, min(1.0, (20 * math.log10(peak) + METER_RANGE_DB) / METER_RANGE_DB))
@@ -1954,7 +1970,10 @@ class LevelMeter(QWidget):
             painter.drawRoundedRect(QRectF(cx, rect.y(), rect.width() - cx, bar_h), radius, radius)
         r, g, b = (round(255 * min(1, v)) for v in self.owner.accent)
         ease = self.owner.effects.ease
-        app_x = self.x_for(self.owner.effects.eased_ceiling() if adjustable else -ease)
+        yours = self.owner.effects.ceiling if adjustable else 0.0
+        limit = self.app_target() if self.app_limit is None else self.app_limit
+        app_x = self.x_for(limit)
+        ease = ease or limit < yours - 0.05  # (still gliding back)
         if ease:  # click protection at work: amber from the app's own limit up to yours
             end = cx if adjustable else rect.width()
             painter.setBrush(QColor(255, 190, 70, 210))
@@ -2231,8 +2250,8 @@ class Flyout(QWidget):
         stack.addWidget(self.meter)
         self.volume_widgets = (self.volume_icon, volume_stack, self.volume_label)
 
-        self.guard_chip = button("chip", "Auto", "Click protection: makes its own, lower limit for songs that your bass and "
-                                 "treble would push too far. Click to switch it on or off",
+        self.guard_chip = button("chip", "Auto", "Click protection: listens to the song and moves its own, lower limit along with "
+                                 "it whenever your bass and treble push too far. Click to switch it on or off",
                                  lambda: self.set_guard(self.guard_chip.isChecked()), checkable=True)
         self.guard_status = label("small")
         self.guard_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -3158,12 +3177,12 @@ class Flyout(QWidget):
         elif not guard.on:
             text, short = "Off: only your limit, " + yours if effects.limiter_ready() else "Off", "Off"
         elif not effects.ease:
-            text, short = "This song is fine: your limit, " + yours if effects.limiter_ready() else "This song is fine", "Song is fine"
+            text, short = "Listening: your limit is fine, " + yours if effects.limiter_ready() else "Listening: all fine", "Listening"
         elif effects.limiter_ready():
             text = "App limit %g dB, yours %s" % (effects.eased_ceiling(), yours)
             short = "App limit %g dB" % effects.eased_ceiling()
         else:
-            text = short = "This song: %d dB down" % effects.ease
+            text = short = "Turned down %d dB" % effects.ease
         text, short = text.replace("-", "\u2212"), short.replace("-", "\u2212")
         self.guard_status.setToolTip(text)
         if self.guard_status.fontMetrics().horizontalAdvance(text) > self.guard_status.width():
@@ -3182,7 +3201,7 @@ class Flyout(QWidget):
     def guard_text(self):
         if self.guard.problem:
             return "Click protection (%s)" % self.guard.problem
-        return "Click protection" + (": this song %d dB down" % self.effects.ease if self.effects.ease else "")
+        return "Click protection" + (": %d dB down now" % self.effects.ease if self.effects.ease else "")
 
     def on_keep_awake(self):
         on = self.awake.isChecked()
