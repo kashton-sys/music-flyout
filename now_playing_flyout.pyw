@@ -375,6 +375,25 @@ class Media(QObject):
         if self.manager:
             asyncio.run_coroutine_threadsafe(self.run_command(name, value), self.loop)
 
+    async def last_song(self, session):
+        """Really to the song before. Most players only go back to the start of the song when
+        it has played for a few seconds; when that happens, "previous" is sent once more."""
+        def same(a, b):
+            return (a.get("title"), a.get("artist")) == (b.get("title"), b.get("artist")) \
+                and abs(a.get("length", 0) - b.get("length", 0)) < 0.5
+        before = await self.read()
+        await session.try_skip_previous_async()
+        rewound = 0
+        for _ in range(20):  # players take a moment to say what they did
+            await asyncio.sleep(0.1)
+            now = await self.read()
+            if not same(now, before):
+                return  # it went to another song
+            rewound = rewound + 1 if now["position"] < before["position"] - 0.5 else 0
+            if rewound >= 4:  # still this song, a little later too: only its start
+                await session.try_skip_previous_async()
+                return
+
     async def run_command(self, name, value):
         try:
             session = self.manager.get_current_session()
@@ -386,6 +405,8 @@ class Media(QObject):
                 await session.try_skip_next_async()
             elif name == "prev":
                 await session.try_skip_previous_async()
+            elif name == "last":
+                await self.last_song(session)
             elif name == "seek":
                 start = seconds(session.get_timeline_properties().start_time)
                 await session.try_change_playback_position_async(int((start + value) * 10_000_000))
@@ -3310,7 +3331,7 @@ class Flyout(QWidget):
         elif count == 2:
             self.media.command("next")
         elif count == 3:
-            self.media.command("prev")
+            self.media.command("last")
         elif count == 4:
             self.step_volume(VOLUME_STEP)
         else:
