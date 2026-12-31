@@ -63,6 +63,12 @@ SOUND EXTRAS
     The white handle on the level bar sets how loud the sound may get at most
     (-12 to 0 dB, default -1 dB; double-click the bar to reset). The red-tinted
     part above it is what the limiter holds back.
+  - Click protection: listens to the song before your boosts are added. If they
+    would push it too far over the top, it turns just that song down, and
+    remembers how much. An amber piece at the end of the level bar shows it is
+    working. Your own bass, treble and ceiling stay as you set them. Switch it
+    off by right-clicking the card. It can not remove clicks that are part of
+    the recording. Needs Equalizer APO and a Windows 10 from 2020 or newer.
   - Surround (pick a mode from the "Surround" chip): headphone surround that
     puts the sound on virtual speakers in front of you, the recording's
     ambience behind you, and the whole thing in a virtual room. Anything in

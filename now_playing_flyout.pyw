@@ -20,6 +20,8 @@ Sound extras:
     Leveler: a headphone virtualizer and volume leveler (see surround_lines).
   - Bass / Treble / Loudness / Surround: need the free Equalizer APO (Windows has no
     built-in equaliser); the card writes its settings into Equalizer APO.
+  - Click protection: listens to the song before the boosts are added, works out how
+    far they would push it over the top, and turns just that song down enough.
   - Keep awake: plays a 15 Hz tone too low to hear, so a headset that switches
     itself off after a while of silence stays on.
   - Headset play/pause button: 1 press play/pause, 2 next, 3 previous,
@@ -31,8 +33,11 @@ Sound extras:
 """
 import asyncio
 import colorsys
+import array
 import datetime
+import itertools
 import math
+import operator
 import os
 import struct
 import sys
@@ -87,6 +92,9 @@ LIMITER_CEILING_DB = -1.0      # default for the loudest the limiter lets the so
 CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level bar can go
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
+GUARD_ALLOWED_DB = 6   # click protection: the limiter may hold back this much (it does that cleanly) before a song is turned down
+GUARD_MOST_DB = 12     # and the most a song is ever turned down
+GUARD_CEILING_DB = -2.0  # a song that is turned down also gets this much room at the top
 COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
 COVER_SEARCH_TRIES = (5, 10, 20, 40)  # failed tries after which the picture is searched for online instead
 HD_RETRY_SECONDS = (5, 15, 30, 60)  # after pressing the reload button: waits between searches for a sharp cover
@@ -895,6 +903,275 @@ class AudioWatcher:
         pass  # the thread does this
 
 
+# ---- click protection --------------------------------------------------------
+def shelf(kind, freq, gain, q, rate):
+    """The numbers for one of Equalizer APO's filters: LSC (low shelf) or HP (cuts the lows)."""
+    w = 2 * math.pi * freq / rate
+    c, al = math.cos(w), math.sin(w) / (2 * q)
+    if kind == "HP":
+        b, a = [(1 + c) / 2, -(1 + c), (1 + c) / 2], [1 + al, -2 * c, 1 - al]
+    else:
+        g = 10 ** (gain / 40)
+        s = 2 * math.sqrt(g) * al
+        b = [g * ((g + 1) - (g - 1) * c + s), 2 * g * ((g - 1) - (g + 1) * c), g * ((g + 1) - (g - 1) * c - s)]
+        a = [(g + 1) + (g - 1) * c + s, -2 * ((g - 1) + (g + 1) * c), (g + 1) + (g - 1) * c - s]
+    return [v / a[0] for v in b] + [a[1] / a[0], a[2] / a[0]]
+
+
+class BoostGuess:
+    """Works out how high a bit of music will peak once the card's boosts are added.
+    Bass is followed properly, treble and surround roughly: compared with Equalizer
+    APO's own result it lands within about 1.5 dB, and rather too high than too low."""
+    STEP = 24  # samples at a time (at 48000 a second)
+
+    def __init__(self, bass, treble, loudness, surround):
+        low = [("LSC", f, g, 0.71) for f, g in ((105, bass), (60, loudness), (80, 1.5 if surround else 0)) if g]
+        if bass > 0 or loudness > 0:
+            low.append(("HP", 25, 0, 0.5))
+        self.filters = [shelf(*f, 48000 / self.STEP) for f in low]
+        high = max(0, treble) + max(0, loudness / 2) + (1.5 if surround else 0)
+        self.high = 0.13 * (10 ** (high / 20) - 1)
+        self.side = 0.15 if surround else 0.0
+
+    def peak(self, sound, skip=0):
+        """sound: floats, left and right in turn. Leaves out the first `skip` steps
+        (the filters need a moment to settle). 1.0 is full loudness."""
+        step, best = self.STEP, 0.0
+        left, right = sound[0::2], sound[1::2]
+        mid = array.array("f", map(operator.add, left, right))
+        side = array.array("f", map(operator.sub, left, right))
+        edges = array.array("f", map(operator.sub, mid[1:], mid))
+        edges.append(0.0)
+        total = list(itertools.accumulate(mid, initial=0.0))[::step]
+        filters = [(f, [0.0, 0.0]) for f in self.filters]
+        for i in range(len(mid) // step):
+            low = boosted = (total[i + 1] - total[i]) / (2 * step)
+            for (b0, b1, b2, a1, a2), z in filters:
+                out = b0 * boosted + z[0]
+                z[0] = b1 * boosted - a1 * out + z[1]
+                z[1] = b2 * boosted - a2 * out
+                boosted = out
+            if i < skip:
+                continue
+            at = i * step
+            part = sound[2 * at:2 * (at + step)]
+            value = max(max(part) + boosted - low, low - boosted - min(part))
+            if value > best * 0.6:  # (only worth a closer look near the top)
+                e, s = edges[at:at + step], side[at:at + step]
+                value += self.high * (max(e) - min(e)) + self.side * (max(s) - min(s))
+                best = max(best, value)
+        return best
+
+
+def open_listener():
+    """What all other programs play, before Equalizer APO: Windows' "process loopback"
+    (Windows 10 from 2020 on). Only its loudness is looked at; nothing is kept or sent."""
+    import ctypes
+    from ctypes import POINTER, c_uint32, c_uint64, c_void_p, cast
+    from comtypes import COMMETHOD, COMObject, GUID, HRESULT, IUnknown
+    from pycaw.api.audioclient import IAudioClient, WAVEFORMATEX
+
+    class Capture(IUnknown):
+        _iid_ = GUID("{C8ADBD64-E71E-48A0-A4DE-185C395CD317}")
+        _methods_ = [COMMETHOD([], HRESULT, "GetBuffer", (["out"], POINTER(c_void_p)), (["out"], POINTER(c_uint32)),
+                               (["out"], POINTER(c_uint32)), (["out"], POINTER(c_uint64)),
+                               (["out"], POINTER(c_uint64))),
+                     COMMETHOD([], HRESULT, "ReleaseBuffer", (["in"], c_uint32)),
+                     COMMETHOD([], HRESULT, "GetNextPacketSize", (["out"], POINTER(c_uint32)))]
+
+    class Operation(IUnknown):
+        _iid_ = GUID("{72A22D78-CDE4-431D-B8CC-843A71199B6D}")
+        _methods_ = [COMMETHOD([], HRESULT, "GetActivateResult", (["out"], POINTER(ctypes.c_long)),
+                               (["out"], POINTER(POINTER(IUnknown))))]
+
+    class Handler(IUnknown):
+        _iid_ = GUID("{41D949AB-9862-444A-80F6-C261334DA5EB}")
+        _methods_ = [COMMETHOD([], HRESULT, "ActivateCompleted", (["in"], POINTER(Operation)))]
+
+    class Agile(IUnknown):
+        _iid_ = GUID("{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}")
+        _methods_ = []
+
+    class Done(COMObject):
+        _com_interfaces_ = [Handler, Agile]
+
+        def __init__(self):
+            super().__init__()
+            self.event = threading.Event()
+
+        def ActivateCompleted(self, _operation):
+            self.event.set()
+            return 0
+
+    class Params(ctypes.Structure):
+        _fields_ = [("type", c_uint32), ("process", c_uint32), ("mode", c_uint32)]
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("kind", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort),
+                    ("r3", ctypes.c_ushort), ("size", ctypes.c_ulong), ("data", c_void_p)]
+
+    class Format(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("tag", ctypes.c_ushort), ("channels", ctypes.c_ushort), ("rate", ctypes.c_ulong),
+                    ("per_second", ctypes.c_ulong), ("frame", ctypes.c_ushort), ("bits", ctypes.c_ushort),
+                    ("extra", ctypes.c_ushort)]
+
+    params = Params(1, os.getpid(), 1)  # everything except this program (its keep-awake tone)
+    blob = Blob(65, 0, 0, 0, ctypes.sizeof(params), cast(ctypes.pointer(params), c_void_p))
+    done = Done()
+    handler, operation = done.QueryInterface(Handler), POINTER(Operation)()
+    activate = ctypes.WinDLL("Mmdevapi").ActivateAudioInterfaceAsync
+    activate.restype = ctypes.c_long
+    activate.argtypes = [ctypes.c_wchar_p, c_void_p, c_void_p, c_void_p, c_void_p]
+    result = activate("VAD\\Process_Loopback", ctypes.byref(IAudioClient._iid_), ctypes.byref(blob),
+                      cast(handler, c_void_p), ctypes.byref(operation))
+    if result < 0 or not done.event.wait(5):
+        raise OSError("Windows can't let this program listen (0x%08x)" % (result & 0xffffffff))
+    result, unknown = operation.GetActivateResult()
+    if result < 0:
+        raise OSError("Windows can't let this program listen (0x%08x)" % (result & 0xffffffff))
+    client = unknown.QueryInterface(IAudioClient)
+    form = Format(3, 2, 48000, 384000, 8, 32, 0)
+    client.Initialize(0, 0x00020000, 10000000, 0, cast(ctypes.pointer(form), POINTER(WAVEFORMATEX)), None)
+    capture = cast(client.GetService(Capture._iid_), POINTER(Capture))
+    client.Start()
+
+    def read():
+        """What was heard since the last call, and whether it follows on without a gap.
+        Windows keeps only 30 ms here, so a piece has to be read in small, quick bites."""
+        heard, whole = bytearray(), True
+        while capture.GetNextPacketSize():
+            data, frames, flags, _position, _clock = capture.GetBuffer()
+            whole = whole and not flags & 1
+            heard += bytes(frames * 8) if flags & 2 else ctypes.string_at(data, frames * 8)
+            capture.ReleaseBuffer(frames)
+        return bytes(heard), whole
+    read.close = client.Stop
+    return read
+
+
+class ClickGuard:
+    """Decides how far the playing song has to be turned down so the boosts don't push
+    it over the top. Saving new sound settings can itself tick, so it does that rarely:
+    down as soon as a song needs it, up again at most once per song, and a song it
+    has met before gets the right amount at its start."""
+
+    def __init__(self, effects, on=True):
+        self.effects, self.on = effects, on
+        self.problem = ""
+        self.known = {}      # song and sound settings -> what it needed
+        self.song = None
+        self.used = None     # the sound settings the readings are for
+        self.readings = []   # the song's highest peaks so far, in dB
+        self.heard = 0       # how many bits of the song were measured
+        self.raised = self.lowered = False
+        self.changed_at = -99.0
+        self.fresh = []      # peaks from the listening thread: (settings, song, peak)
+        self.thread = None
+
+    # ---- listening (its own thread) ------------------------------------------
+    def setup(self):
+        e = self.effects
+        return (e.bass, e.treble, e.loudness, e.surround)
+
+    def useful(self):
+        bass, treble, loudness, surround = self.setup()
+        return self.on and (bass > 0 or treble > 0 or loudness > 0 or surround) and self.effects.available()
+
+    def start(self):
+        if self.thread is None and not DEMO and sys.platform == "win32" and self.useful():
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+
+    def run(self):
+        read = None
+        try:
+            try:
+                import comtypes
+                comtypes.CoInitializeEx(0)
+            except OSError:
+                pass  # already set up for this thread
+            read = open_listener()
+            log("click protection is listening")
+            setup, guess, piece = None, None, 96000  # a piece: a quarter second
+            while self.useful():
+                if self.setup() != setup:
+                    setup = self.setup()
+                    guess = BoostGuess(*setup)
+                song, sound, whole = self.song, b"", True
+                read()  # (old sound)
+                began = time.monotonic()
+                while whole and len(sound) < piece and time.monotonic() - began < 0.4:
+                    time.sleep(0.008)
+                    more, whole = read()
+                    sound += more
+                if whole and len(sound) >= piece:
+                    bit = array.array("f", sound[:piece])
+                    if max(bit) > 0.02:
+                        self.fresh.append((setup, song, guess.peak(bit, 100)))
+                time.sleep(0.5 if self.heard < 40 else 1.5)  # a piece now and then is enough, and saves work
+        except Exception as error:
+            if read is None:  # (otherwise it was working: the card starts it again)
+                self.problem = "Windows doesn't let it listen on this PC"
+                self.on = False
+            log("click protection stopped:", type(error).__name__, error, traceback.format_exc())
+        finally:
+            if read:
+                try:
+                    read.close()
+                except Exception:
+                    pass
+            self.thread = None
+
+    # ---- deciding (called twice a second by the card) --------------------------
+    def now_playing(self, song):
+        if song != self.song:
+            self.song = song
+            self.begin()
+
+    def begin(self):
+        self.readings, self.heard, self.raised, self.lowered = [], 0, False, False
+
+    def highest(self):
+        """How high this song peaks with the boosts, in dB. The very highest reading is left out: one odd peak isn't the song."""
+        return self.readings[1] if len(self.readings) > 1 else -99.0
+
+    def decide(self, now):
+        """The turning-down that should be used from now on, in whole dB."""
+        current = self.effects.ease
+        if not self.useful():
+            self.fresh.clear()
+            return 0
+        if self.setup() != self.used:
+            self.used = self.setup()
+            self.begin()
+        fresh, self.fresh = self.fresh, []
+        for setup, song, peak in fresh:
+            if setup == self.used and song == self.song and peak > 0:
+                self.readings = sorted(self.readings + [20 * math.log10(peak)], reverse=True)[:2]
+                self.heard += 1
+        if self.song is None and self.heard >= 120:
+            self.begin()  # no song to go by (a game, a call): start over now and then
+        key = (self.song, self.used)
+        met = self.song is not None and key in self.known
+        highest = max(self.highest(), self.known[key] if met else -99.0)
+        need = max(0, min(GUARD_MOST_DB, math.ceil(highest - self.effects.room())))
+        if self.song is not None and self.heard >= 8:
+            if len(self.known) > 500:
+                self.known.clear()
+            self.known[key] = highest
+        if need > current and (met or self.heard >= 4) and now - self.changed_at > 6:
+            if self.lowered:  # a second time in one song: a little extra, so there is no third
+                need = min(GUARD_MOST_DB, need + 1)
+            self.lowered, self.changed_at = True, now
+            return need
+        # Turned down more than this song needs: up again, once, when that is clear.
+        if current - need >= 2 and (self.heard >= 25 or (met and self.heard < 8)) and not self.raised:
+            self.raised, self.changed_at = True, now
+            return need
+        return current
+
+
 # ---- keep-awake tone -------------------------------------------------------
 class KeepAwake(QObject):
     """Loops a very quiet 15 Hz tone (too low to hear) on the default output, so
@@ -1051,6 +1328,7 @@ class Effects:
         style = settings.value("tone_style", "natural")
         self.style = style if style in TONE_STYLES else "natural"
         self.leveler = flag(settings, "leveler")
+        self.ease = 0  # dB the click protection takes off right now (never saved, never touches your own settings)
         self.limiter_checked = (0.0, False)
         self.error = ""
 
@@ -1082,20 +1360,34 @@ class Effects:
     def available(self):
         return DEMO or self.config_dir() is not None
 
+    def headroom(self):
+        """Without the limiter: turn everything down by part of the biggest boost, so loud
+        songs have some room before they distort."""
+        if self.limiter_ready():
+            return 0
+        boost = max(0, max(0, self.bass) + self.loudness, max(0, self.treble) + self.loudness / 2)
+        return round(boost * HEADROOM_SHARE) + (1 if self.surround else 0)
+
+    def room(self):
+        """How high the boosted sound may peak before the click protection steps in (dB)."""
+        if self.limiter_ready():
+            return self.eased_ceiling(1) + GUARD_ALLOWED_DB
+        return self.headroom() - 0.5
+
+    def eased_ceiling(self, ease=None):
+        ceiling = max(CEILING_LOWEST_DB, min(0.0, self.ceiling))
+        return min(ceiling, GUARD_CEILING_DB) if (self.ease if ease is None else ease) else ceiling
+
     def text(self):
         lines = ["# Written by Music Flyout for Windows. Change these from its card; edits here get overwritten."]
         loud_high = self.loudness / 2
-        boost = max(0, max(0, self.bass) + self.loudness, max(0, self.treble) + loud_high)
         # The limiter is always on when it's installed: it does nothing until a peak
         # would go above the ceiling you set on the level bar, then holds just that
         # peak down (and any filter can nudge peaks over the top, even cuts).
         limiter = self.limiter_ready()
-        if not limiter:
-            # No limiter: turn everything down by part of the biggest boost so loud
-            # songs have some room before they distort.
-            headroom = round(boost * HEADROOM_SHARE) + (1 if self.surround else 0)
-            if headroom:
-                lines.append("Preamp: -%d dB" % headroom)
+        down = self.headroom() + self.ease  # (ease: what the click protection takes off this song)
+        if down:
+            lines.append("Preamp: -%d dB" % down)
         if self.bass:
             lines.append("Filter: ON LSC Fc 105 Hz Gain %d dB Q 0.71" % self.bass)
         if self.treble:
@@ -1117,7 +1409,7 @@ class Effects:
         if limiter:
             # Last in line: keeps the full loudness but holds back just the peaks that
             # would go over the top and crackle. LoudMax's dials run -30..0 dB as 0..1.
-            ceiling = max(CEILING_LOWEST_DB, min(0.0, self.ceiling))
+            ceiling = self.eased_ceiling()
             # Volume leveler (like Dolby's): the limiter's threshold goes down, which
             # lifts everything by that much while the loud parts stay held at the
             # ceiling, so quiet passages come up closer to the loud ones.
@@ -1136,6 +1428,22 @@ class Effects:
             self.limiter_checked = (now, ready)
         return ready
 
+    @staticmethod
+    def write(path, data):
+        """Saves only real changes, because Equalizer APO loads the file again each time (which
+        can tick). Never leaves the file empty for a moment: that would drop all effects."""
+        try:
+            with open(path, "r+b") as f:
+                old = f.read()
+                if old == data:
+                    return
+                f.seek(0)
+                f.write(data + b"\n" * (len(old) - len(data)))
+                f.truncate(len(data))
+        except FileNotFoundError:
+            with open(path, "wb") as f:
+                f.write(data)
+
     def apply(self):
         self.settings.setValue("bass", self.bass)
         self.settings.setValue("treble", self.treble)
@@ -1149,8 +1457,7 @@ class Effects:
         if not folder:
             return False
         try:
-            with open(os.path.join(folder, EQ_FILE), "w", encoding="utf-8") as f:
-                f.write(self.text())
+            self.write(os.path.join(folder, EQ_FILE), self.text().replace("\n", os.linesep).encode("utf-8"))
             main = os.path.join(folder, "config.txt")
             existing = ""
             if os.path.exists(main):
@@ -1580,13 +1887,15 @@ class LevelMeter(QWidget):
         return round(max(CEILING_LOWEST_DB, min(0.0, db)) * 2) / 2  # half-dB steps
 
     def refresh_tip(self):
+        ease = self.owner.effects.ease
+        eased = "Click protection: this song is turned down %d dB. " % ease if ease else ""
         if self.owner.effects.limiter_ready():
-            self.setToolTip("How loud the sound is right now. Drag the white handle to set the loudest it may "
+            self.setToolTip(eased + "How loud the sound is right now. Drag the white handle to set the loudest it may "
                             "get (now %.1f dB); double-click to reset to %.1f dB."
                             % (self.owner.effects.ceiling, LIMITER_CEILING_DB))
             self.setCursor(Qt.SizeHorCursor)
         else:
-            self.setToolTip("How loud the sound is right now")
+            self.setToolTip(eased + "How loud the sound is right now")
             self.unsetCursor()
 
     def drag_to(self, event):
@@ -1640,6 +1949,11 @@ class LevelMeter(QWidget):
             painter.setBrush(QColor(255, 110, 100, 70))
             painter.drawRoundedRect(QRectF(cx, rect.y(), rect.width() - cx, bar_h), radius, radius)
         r, g, b = (round(255 * min(1, v)) for v in self.owner.accent)
+        ease = self.owner.effects.ease
+        if ease:  # click protection at work: an amber piece at the end, as long as what it takes off
+            x = self.x_for(-ease)
+            painter.setBrush(QColor(255, 190, 70, 210))
+            painter.drawRoundedRect(QRectF(x, rect.y(), rect.width() - x, bar_h), radius, radius)
         if self.level > 0.005:
             fill = QLinearGradient(0, 0, rect.width(), 0)
             fill.setColorAt(0, QColor(r, g, b))
@@ -1807,6 +2121,9 @@ class Flyout(QWidget):
         self.meter_timer = QTimer(self, interval=40, timeout=self.update_meter)
         self.meter_timer.start()
         self.effects_timer = QTimer(self, singleShot=True, interval=150, timeout=self.save_effects)
+        self.guard = ClickGuard(self.effects, flag(self.settings, "click_guard", True))
+        self.guard_timer = QTimer(self, interval=500, timeout=self.check_guard)
+        self.guard_timer.start()
         self.refresh_effects()
         self.eq_check_timer = QTimer(self, interval=4000, timeout=self.refresh_effects)
         self.eq_check_timer.start()
@@ -2217,7 +2534,9 @@ class Flyout(QWidget):
     def contextMenuEvent(self, event):
         sizes = COVER_SIZES if self.placed == "beside" else []
         self.pick_from(None, LAYOUTS, {}, self.layout_name, self.set_layout, event.globalPos(),
-                       [(text, lambda s=share: self.pick_cover_size(s)) for share, text in sizes])
+                       [(text, lambda s=share: self.pick_cover_size(s)) for share, text in sizes]
+                       + ([(self.guard_text(), lambda: self.set_guard(not self.guard.on), self.guard.on)]
+                          if self.effects.available() else []))
 
     # ---- size and style ----------------------------------------------------
     def px(self, value):
@@ -2622,6 +2941,7 @@ class Flyout(QWidget):
             chip.blockSignals(False)
         if tray:
             tray.setToolTip((title + " — " + info.get("artist", "")) if title else APP_NAME)
+        self.guard.now_playing((title, info.get("artist")) if title else None)
         key = (title, info.get("artist"), playing)
         if title and key != self.last_key and not self.first_state and not self.isMinimized():
             self.present()
@@ -2750,8 +3070,12 @@ class Flyout(QWidget):
             action.triggered.connect(lambda _checked=False, k=key: choose(k))
         if more:
             menu.addSeparator()
-        for text, run in more:
-            menu.addAction(text).triggered.connect(lambda _checked=False, f=run: f())
+        for text, run, *ticked in more:  # (a third part makes it an on/off choice)
+            action = menu.addAction(text)
+            if ticked:
+                action.setCheckable(True)
+                action.setChecked(ticked[0])
+            action.triggered.connect(lambda _checked=False, f=run: f())
         menu.exec(where or chip.mapToGlobal(QPoint(0, chip.height() + self.px(4))))
         self.update_sound_chips()  # (a chip that is a toggle flips when clicked; put it right)
 
@@ -2792,6 +3116,31 @@ class Flyout(QWidget):
             self.meter.refresh_tip()
             self.meter.update()
             self.effects_timer.start()
+
+    def check_guard(self):
+        """Click protection: turns the playing song down (or back up) when it asks for that."""
+        self.guard.start()
+        if self.effects_timer.isActive():
+            return  # a slider is being moved; that saves in a moment anyway
+        ease = self.guard.decide(_now())
+        if ease != self.effects.ease:
+            log("click protection: %d dB down (was %d)" % (ease, self.effects.ease))
+            self.effects.ease = ease
+            if self.effects.available():
+                self.effects.apply()
+            self.meter.refresh_tip()
+            self.meter.update()
+
+    def set_guard(self, on):
+        self.settings.setValue("click_guard", on)
+        self.guard.on, self.guard.problem = on, ""
+        self.guard.changed_at = -99.0
+        self.check_guard()
+
+    def guard_text(self):
+        if self.guard.problem:
+            return "Click protection (%s)" % self.guard.problem
+        return "Click protection" + (": this song %d dB down" % self.effects.ease if self.effects.ease else "")
 
     def on_keep_awake(self):
         on = self.awake.isChecked()
@@ -2850,6 +3199,37 @@ def tray_icon():
 
 
 tray = None
+only_copy_mark = None
+
+
+def only_copy(name, seconds=45):
+    """False when another copy is already starting up (it may take a while on a busy PC,
+    before it can be reached): waits until that one can be asked to show its card."""
+    global only_copy_mark
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    only_copy_mark = kernel32.CreateMutexW(None, False, "Local\\" + name)
+    if not only_copy_mark:
+        return True
+    until = _now() + seconds
+    while kernel32.WaitForSingleObject(only_copy_mark, 0) not in (0, 0x80):  # ours, or left by a crashed copy
+        socket = QLocalSocket()
+        socket.connectToServer(name)
+        if socket.waitForConnected(500):
+            socket.write(b"show")
+            socket.waitForBytesWritten(2000)
+            socket.disconnectFromServer()
+            return False
+        if _now() > until:
+            log("another copy is starting but can't be reached; not starting a second one")
+            return False
+        time.sleep(0.25)
+    return True
 
 
 def main():
@@ -2880,6 +3260,8 @@ def main():
                               QLocalSocket.LocalSocketError.ConnectionRefusedError):
         # A copy is running but didn't answer in time: never start a second one.
         log("another copy is running but busy (%s); not starting a second one" % socket.errorString())
+        return 0
+    if not only_copy(server_name):
         return 0
     QLocalServer.removeServer(server_name)  # clears what a crashed copy may have left behind
     server = QLocalServer()
@@ -2983,6 +3365,16 @@ def main():
                 action.setChecked(action.data() == flyout.layout_name)
         layout_menu.aboutToShow.connect(tick_layout)
         menu.addAction(native_action)
+        guard_action = QAction("Click protection", menu, checkable=True)
+        guard_action.setToolTip("Turns a song down by itself when your bass and treble would push it over the top")
+        guard_action.triggered.connect(flyout.set_guard)
+
+        def show_guard():
+            guard_action.setVisible(flyout.effects.available())
+            guard_action.setChecked(flyout.guard.on)
+            guard_action.setText(flyout.guard_text())
+        menu.aboutToShow.connect(show_guard)
+        menu.addAction(guard_action)
         notice_action = QAction("Tell me when there is a new version", menu, checkable=True)
         notice_action.triggered.connect(lambda on: settings.setValue("update_notice", on))
         menu.aboutToShow.connect(lambda: notice_action.setChecked(flag(settings, "update_notice", True)))
