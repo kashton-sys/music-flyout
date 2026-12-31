@@ -65,8 +65,10 @@ SOUND EXTRAS
     part above it is what the limiter holds back.
   - Click protection: listens to the song before your boosts are added. Where
     they would push it too far over the top it turns the sound down, and back up
-    when the song gets quieter. The amber handle on the level bar is the app's
-    own limit, moving along with the song; the white one is yours and stays put.
+    when the song gets quieter. It slides the volume Windows keeps for each
+    playing program, so there are no ticks or jumps, and puts it back afterwards.
+    The amber handle on the level bar shows how far it is turned down; the white
+    one is your own limit and stays put.
     Switch it on or off with the Auto button under the level bar, or by
     right-clicking the card. It can not remove clicks that are part of
     the recording. Needs Equalizer APO and a Windows 10 from 2020 or newer.
