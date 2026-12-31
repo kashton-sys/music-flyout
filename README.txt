@@ -65,9 +65,10 @@ SOUND EXTRAS
     part above it is what the limiter holds back.
   - Click protection: listens to the song before your boosts are added. If they
     would push it too far over the top, it turns just that song down, and
-    remembers how much. An amber piece at the end of the level bar shows it is
-    working. Your own bass, treble and ceiling stay as you set them. Switch it
-    off by right-clicking the card. It can not remove clicks that are part of
+    remembers how much. The amber handle on the level bar is the limit the app
+    made for this song, the white one is yours; yours never moves by itself.
+    Switch it on or off with the Auto button under the level bar, or by
+    right-clicking the card. It can not remove clicks that are part of
     the recording. Needs Equalizer APO and a Windows 10 from 2020 or newer.
   - Surround (pick a mode from the "Surround" chip): headphone surround that
     puts the sound on virtual speakers in front of you, the recording's

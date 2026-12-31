@@ -1371,12 +1371,14 @@ class Effects:
     def room(self):
         """How high the boosted sound may peak before the click protection steps in (dB)."""
         if self.limiter_ready():
-            return self.eased_ceiling(1) + GUARD_ALLOWED_DB
+            return min(self.eased_ceiling(0), GUARD_CEILING_DB) + GUARD_ALLOWED_DB
         return self.headroom() - 0.5
 
     def eased_ceiling(self, ease=None):
+        """The limit in use: yours, or the lower one the click protection made for this song."""
+        ease = self.ease if ease is None else ease
         ceiling = max(CEILING_LOWEST_DB, min(0.0, self.ceiling))
-        return min(ceiling, GUARD_CEILING_DB) if (self.ease if ease is None else ease) else ceiling
+        return max(CEILING_LOWEST_DB, min(ceiling - ease / 2, GUARD_CEILING_DB)) if ease else ceiling
 
     def text(self):
         lines = ["# Written by Music Flyout for Windows. Change these from its card; edits here get overwritten."]
@@ -1889,6 +1891,8 @@ class LevelMeter(QWidget):
     def refresh_tip(self):
         ease = self.owner.effects.ease
         eased = "Click protection: this song is turned down %d dB. " % ease if ease else ""
+        if ease and self.owner.effects.limiter_ready():
+            eased += "The amber handle is the app's own limit. "
         if self.owner.effects.limiter_ready():
             self.setToolTip(eased + "How loud the sound is right now. Drag the white handle to set the loudest it may "
                             "get (now %.1f dB); double-click to reset to %.1f dB."
@@ -1950,10 +1954,11 @@ class LevelMeter(QWidget):
             painter.drawRoundedRect(QRectF(cx, rect.y(), rect.width() - cx, bar_h), radius, radius)
         r, g, b = (round(255 * min(1, v)) for v in self.owner.accent)
         ease = self.owner.effects.ease
-        if ease:  # click protection at work: an amber piece at the end, as long as what it takes off
-            x = self.x_for(-ease)
+        app_x = self.x_for(self.owner.effects.eased_ceiling() if adjustable else -ease)
+        if ease:  # click protection at work: amber from the app's own limit up to yours
+            end = cx if adjustable else rect.width()
             painter.setBrush(QColor(255, 190, 70, 210))
-            painter.drawRoundedRect(QRectF(x, rect.y(), rect.width() - x, bar_h), radius, radius)
+            painter.drawRoundedRect(QRectF(app_x, rect.y(), end - app_x, bar_h), radius, radius)
         if self.level > 0.005:
             fill = QLinearGradient(0, 0, rect.width(), 0)
             fill.setColorAt(0, QColor(r, g, b))
@@ -1966,13 +1971,14 @@ class LevelMeter(QWidget):
             x = min(rect.width() - 2, rect.width() * self.hold)
             painter.setBrush(QColor(255, 255, 255, 150))
             painter.drawRect(QRectF(x - 1, rect.y(), 2, bar_h))
-        if adjustable:  # the ceiling handle: a small white pill across the bar
+        if adjustable:  # the ceiling handle: a small white pill across the bar (amber: the app's own limit)
             w = max(3.0, self.owner.px(4))
-            x = max(0.0, min(full.width() - w, cx - w / 2))
-            painter.setBrush(QColor(0, 0, 0, 60))
-            painter.drawRoundedRect(QRectF(x - 1, 0, w + 2, full.height()), w / 2 + 1, w / 2 + 1)
-            painter.setBrush(QColor(255, 255, 255, 235))
-            painter.drawRoundedRect(QRectF(x, 1, w, full.height() - 2), w / 2, w / 2)
+            for at, color in ([(app_x, QColor(255, 190, 70))] if ease else []) + [(cx, QColor(255, 255, 255, 235))]:
+                x = max(0.0, min(full.width() - w, at - w / 2))
+                painter.setBrush(QColor(0, 0, 0, 60))
+                painter.drawRoundedRect(QRectF(x - 1, 0, w + 2, full.height()), w / 2 + 1, w / 2 + 1)
+                painter.setBrush(color)
+                painter.drawRoundedRect(QRectF(x, 1, w, full.height() - 2), w / 2, w / 2)
 
 
 def shadowed(widget):
@@ -2090,7 +2096,7 @@ class Flyout(QWidget):
         self.stage, self.stage_boxes = None, []
         self.more_open = flag(self.settings, "more_open")
         self.new_size = False  # another layout was chosen while maximised
-        self.effects_available = None
+        self.effects_available = effects.available()  # (before measuring the card)
         self.info = {}
         self.last_key = None
         self.first_state = True
@@ -2124,6 +2130,7 @@ class Flyout(QWidget):
         self.guard = ClickGuard(self.effects, flag(self.settings, "click_guard", True))
         self.guard_timer = QTimer(self, interval=500, timeout=self.check_guard)
         self.guard_timer.start()
+        self.show_guard()
         self.refresh_effects()
         self.eq_check_timer = QTimer(self, interval=4000, timeout=self.refresh_effects)
         self.eq_check_timer.start()
@@ -2224,6 +2231,13 @@ class Flyout(QWidget):
         stack.addWidget(self.meter)
         self.volume_widgets = (self.volume_icon, volume_stack, self.volume_label)
 
+        self.guard_chip = button("chip", "Auto", "Click protection: makes its own, lower limit for songs that your bass and "
+                                 "treble would push too far. Click to switch it on or off",
+                                 lambda: self.set_guard(self.guard_chip.isChecked()), checkable=True)
+        self.guard_status = label("small")
+        self.guard_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.guard_widgets = (self.guard_chip, self.guard_status)
+
         self.bass_label, self.bass, self.bass_value = self.tone_slider("Bass", self.effects.bass)
         self.treble_label, self.treble, self.treble_value = self.tone_slider("Treble", self.effects.treble)
         self.loud_label, self.loudness, self.loud_value = self.tone_slider(
@@ -2231,7 +2245,7 @@ class Flyout(QWidget):
             "Up: fuller sound, lifts the deep bass and top treble. Down: lighter, softens them")
         self.tone_widgets = (self.bass_label, self.bass, self.bass_value, self.treble_label, self.treble,
                              self.treble_value, self.loud_label, self.loudness, self.loud_value)
-        for row, widgets in enumerate([self.volume_widgets, self.tone_widgets[0:3], self.tone_widgets[3:6],
+        for row, widgets in enumerate([self.volume_widgets, self.guard_widgets, self.tone_widgets[0:3], self.tone_widgets[3:6],
                                        self.tone_widgets[6:9]]):
             for column, widget in enumerate(widgets):
                 grid.addWidget(widget, row, column, Qt.AlignVCenter)
@@ -2239,7 +2253,7 @@ class Flyout(QWidget):
                                 "Windows has no equaliser of its own. Equalizer APO is free: install it, tick "
                                 "your headset in its Device Selector, restart the PC, and these controls appear.",
                                 lambda: QDesktopServices.openUrl(QUrl(EQ_URL)))
-        grid.addWidget(self.eq_notice, 4, 0, 1, 3, Qt.AlignLeft)
+        grid.addWidget(self.eq_notice, 5, 0, 1, 3, Qt.AlignLeft)
 
         self.chips_row = QWidget()
         chips = QHBoxLayout(self.chips_row)
@@ -2340,6 +2354,8 @@ class Flyout(QWidget):
         for widget in self.tone_widgets:
             widget.setVisible(tones and not dials)
         self.dials.setVisible(tones and dials)
+        for widget in self.guard_widgets:
+            widget.setVisible(tones)
         self.eq_notice.setVisible(not available and not folded)
         self.sound_row.setVisible(available and not folded)
         self.chips_row.setVisible(not folded)
@@ -3113,6 +3129,7 @@ class Flyout(QWidget):
         """Drag handle on the level bar: the loudest the limiter lets the sound get."""
         if db != self.effects.ceiling:
             self.effects.ceiling = db
+            self.show_guard()
             self.meter.refresh_tip()
             self.meter.update()
             self.effects_timer.start()
@@ -3130,6 +3147,31 @@ class Flyout(QWidget):
                 self.effects.apply()
             self.meter.refresh_tip()
             self.meter.update()
+        self.show_guard()
+
+    def show_guard(self):
+        """The Auto button, and beside it what the click protection is doing now."""
+        guard, effects = self.guard, self.effects
+        yours = "%g dB" % effects.ceiling
+        if guard.problem:
+            text, short = "Can't listen on this PC", "Not on this PC"
+        elif not guard.on:
+            text, short = "Off: only your limit, " + yours if effects.limiter_ready() else "Off", "Off"
+        elif not effects.ease:
+            text, short = "This song is fine: your limit, " + yours if effects.limiter_ready() else "This song is fine", "Song is fine"
+        elif effects.limiter_ready():
+            text = "App limit %g dB, yours %s" % (effects.eased_ceiling(), yours)
+            short = "App limit %g dB" % effects.eased_ceiling()
+        else:
+            text = short = "This song: %d dB down" % effects.ease
+        text, short = text.replace("-", "\u2212"), short.replace("-", "\u2212")
+        self.guard_status.setToolTip(text)
+        if self.guard_status.fontMetrics().horizontalAdvance(text) > self.guard_status.width():
+            text = short  # (little room in the strip layout)
+        if text != self.guard_status.text():
+            self.guard_status.setText(text)
+        self.guard_chip.setChecked(guard.on)
+        self.guard_chip.setEnabled(not guard.problem)
 
     def set_guard(self, on):
         self.settings.setValue("click_guard", on)
