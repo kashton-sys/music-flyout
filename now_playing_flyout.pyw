@@ -105,7 +105,10 @@ CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level ba
 LEVELER_DB = -6.0              # Leveler: quiet parts come up by up to this much (limiter threshold)
 HEADROOM_SHARE = 0.5  # without the limiter: how much of a boost is taken back off the overall level (1 = all)
 GUARD_ALLOWED_DB = 3   # click protection: the limiter may hold back this much (it does that cleanly) before a song is turned down
-GUARD_MOST_DB = 12     # and the most a song is ever turned down
+GUARD_MOST_DB = 12     # and the most a song is ever turned down without the limiter
+GUARD_GENTLE = 0.7     # with the limiter, which catches the rest cleanly: only this share of it,
+GUARD_GENTLE_DB = 3.5  # and no more than this (more was heard as too harsh), except that songs
+GUARD_FAR_DB = 7       # further over than this get half of the rest on top
 GUARD_CEILING_DB = -2.0  # (reckoned from here, also when your own ceiling is higher)
 GUARD_WINDOW = 8       # seconds of the song it goes by
 COVER_RETRY_SECONDS = (0.5, 1, 1, 2, 3, 5, 10)  # waits between tries for a song's picture; the last one repeats
@@ -1343,6 +1346,8 @@ class ClickGuard:
         if highest is None or now - self.readings[-1][0] > 2:
             return current  # nothing new to go by (paused, or a new song that has just begun)
         over = max(0, min(GUARD_MOST_DB, highest - self.effects.room()))
+        if self.effects.limiter_ready():
+            over = min(GUARD_GENTLE_DB, over * GUARD_GENTLE) + max(0, over - GUARD_FAR_DB) / 2
         if over > current:
             return math.ceil(over * 2) / 2
         if current and over <= max(0, current - 1) and now - self.readings[0][0] > GUARD_WINDOW / 2:
