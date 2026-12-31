@@ -55,7 +55,9 @@ SOUND EXTRAS
       3 presses previous song
     Presses up to about 2 seconds apart count as one group, so the action
     happens about 2 seconds after your last press.
-    Turn it off from the headphones icon's right-click menu.
+    To change what the presses do, how long it waits or how far the volume
+    goes, or to turn it off: "Headset button..." in the right-click menu of
+    the card or the headphones icon, or "Headset button" in the launcher.
   - No crackle: if the free LoudMax limiter (LoudMax64.dll, from
     https://loudmax.blogspot.com) is in Equalizer APO's VSTPlugins folder, the
     card adds it automatically, so big boosts stay loud without distorting.

@@ -25,7 +25,7 @@ Sound extras:
   - Keep awake: plays a 15 Hz tone too low to hear, so a headset that switches
     itself off after a while of silence stays on.
   - Headset play/pause button: 1 press play/pause, 2 next, 3 previous,
-    4 volume up, 5 volume down (can be turned off from the tray icon's menu).
+    4 volume up, 5 volume down. "Headset button..." in the menus changes all that.
 
   pythonw now_playing_flyout.pyw          start (or show the card if running)
   pythonw now_playing_flyout.pyw --background   start hidden (used at sign-in)
@@ -52,7 +52,7 @@ from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
                                QPushButton, QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
@@ -85,9 +85,20 @@ GLYPH = {"prev": "", "play": "", "pause": "", "next": "", "volume": 
 TONE_HZ = 15          # keep-awake tone: far below what people can hear
 TONE_LEVEL = 0.004    # about -48 dB: quiet, but not digital silence
 METER_RANGE_DB = 45   # the level meter shows the top 45 dB
-VOLUME_STEP = 10      # percent, for 4 / 5 presses of the headset button
+VOLUME_STEP = 10      # percent, for the headset button (can be changed in its window)
 CLICK_GAP_MS = 2000   # presses closer together than this count as one group (the Stealth 600X
                       # needs about a second between presses; 2 s leaves room to spare)
+# What presses of the headset button can do, and what 1 to 5 of them do until you pick something else.
+HEADSET_ACTIONS = [("play", "Play / pause"), ("next", "Next song"), ("last", "Song before"),
+                   ("restart", "Start this song again"), ("forward", "Skip 10 seconds ahead"),
+                   ("back", "Go 10 seconds back"), ("volume_up", "Volume up"), ("volume_down", "Volume down"),
+                   ("mute", "Mute / unmute"), ("shuffle", "Shuffle on / off"), ("repeat", "Repeat on / off"),
+                   ("card", "Show / hide this app's card"), ("awake", "Keep awake on / off"),
+                   ("guard", "Click protection (Auto) on / off"), ("nothing", "Nothing")]
+HEADSET_NORMAL = ("play", "next", "last", "volume_up", "volume_down")
+HEADSET_WAITS = [(1000, "1 second"), (1500, "1.5 seconds"), (2000, "2 seconds (normal)"), (2500, "2.5 seconds"),
+                 (3000, "3 seconds")]
+HEADSET_STEPS = [(2, "2%"), (5, "5%"), (10, "10% (normal)"), (15, "15%"), (20, "20%")]
 LIMITER_DLL = "LoudMax64.dll"  # free limiter, in Equalizer APO's VSTPlugins folder
 LIMITER_CEILING_DB = -1.0      # default for the loudest the limiter lets the sound get
 CEILING_LOWEST_DB = -12.0      # how far down the ceiling handle on the level bar can go
@@ -111,6 +122,22 @@ LAUNCHER = os.path.join(os.environ.get("LOCALAPPDATA", ""), "MusicFlyoutLauncher
 def flag(settings, key, default=False):
     value = settings.value(key, default)
     return value if isinstance(value, bool) else str(value).lower() == "true"
+
+
+def press_action(settings, count):
+    """What this many presses of the headset button do."""
+    normal = HEADSET_NORMAL[count - 1]
+    action = settings.value("headset_press_%d" % count, normal)
+    return action if action in dict(HEADSET_ACTIONS) else normal
+
+
+def number(settings, key, choices, default):
+    """A saved number, if it is one of the choices."""
+    try:
+        value = int(settings.value(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value in dict(choices) else default
 
 
 def log(*parts):
@@ -867,6 +894,15 @@ class Volume:
         except Exception:
             self.connect()
 
+    def mute(self, on):
+        if self.demo:
+            self.demo[1] = on
+            return
+        try:
+            self.endpoint.SetMute(on, None)
+        except Exception:
+            self.connect()
+
 
 class AudioWatcher:
     """Reads the volume, the live level and the default device on its own thread.
@@ -878,6 +914,7 @@ class AudioWatcher:
         self.state = None   # (percent, muted), or None when there's no volume control
         self.level = None
         self.wanted = None  # a volume change for the thread to apply
+        self.wanted_mute = None  # the same for mute
         self.ready = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
         self.ready.wait(3)
@@ -897,7 +934,10 @@ class AudioWatcher:
                 wanted, self.wanted = self.wanted, None
                 if wanted is not None:
                     volume.set(wanted)
-                if tick % 17 == 0 or wanted is not None:  # volume about every 0.7 s
+                mute, self.wanted_mute = self.wanted_mute, None
+                if mute is not None:
+                    volume.mute(mute)
+                if tick % 17 == 0 or wanted is not None or mute is not None:  # volume about every 0.7 s
                     self.state = volume.get()
                 self.level = volume.peak()
                 if tick % 75 == 74:  # every 3 s: follow a new default device
@@ -921,6 +961,11 @@ class AudioWatcher:
         self.wanted = percent
         if self.state:
             self.state = (percent, self.state[1])
+
+    def mute(self, on):
+        self.wanted_mute = on
+        if self.state:
+            self.state = (self.state[0], on)
 
     def follow_default(self):
         pass  # the thread does this
@@ -1614,6 +1659,7 @@ class HeadsetButton(QObject):
     def __init__(self, enabled=True):
         super().__init__()
         self.enabled = enabled
+        self.only_one = False  # nothing is set for 2 or more presses, so there is nothing to wait for
         self.count = 0
         self.down = False
         self.timer = QTimer(self, singleShot=True, interval=CLICK_GAP_MS, timeout=self.finish)
@@ -1621,9 +1667,18 @@ class HeadsetButton(QObject):
         if sys.platform == "win32" and not DEMO:
             threading.Thread(target=self.run, daemon=True).start()
 
+    def set_up(self, settings):
+        """Goes by what is picked in the headset button window."""
+        self.enabled = flag(settings, "headset_clicks", True)
+        self.timer.setInterval(number(settings, "headset_wait_ms", HEADSET_WAITS, CLICK_GAP_MS))
+        self.only_one = all(press_action(settings, count) == "nothing" for count in range(2, 6))
+
     def on_press(self):
         self.count += 1
-        self.timer.start()
+        if self.only_one:
+            self.finish()
+        else:
+            self.timer.start()
 
     def finish(self):
         count, self.count = self.count, 0
@@ -1698,6 +1753,146 @@ class HeadsetButton(QObject):
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
+
+
+class PickBox(QComboBox):
+    """A drop-down list with its arrow drawn on (styled lists lose theirs). Scrolling past doesn't change it."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(QColor(165, 165, 175) if self.isEnabled() else QColor(90, 90, 98))
+        painter.drawText(self.rect().adjusted(0, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, "\u25be")
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class HeadsetWindow(QWidget):
+    """Where you pick what the headset button does. Every change is saved straight away."""
+
+    def __init__(self, settings, headset):
+        super().__init__(None, Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowStaysOnTopHint)
+        self.settings, self.headset = settings, headset
+        self.setWindowTitle("Headset button")
+        self.setObjectName("headset")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet("""
+            QWidget#headset { background: rgb(24,24,28); }
+            QLabel, QCheckBox { color: white; font-family: 'Segoe UI'; font-size: 10pt; }
+            QLabel#head { font-size: 15pt; font-weight: 600; }
+            QLabel#dim { color: rgb(165,165,175); font-size: 9pt; }
+            QLabel#heard { color: white; background: rgb(42,42,49); border-radius: 6px; padding: 9px; }
+            QLabel:disabled { color: rgb(100,100,108); }
+            QComboBox, QPushButton { color: white; background: rgb(42,42,49); border: 1px solid rgb(62,62,72);
+                border-radius: 6px; padding: 5px 10px; font-family: 'Segoe UI'; font-size: 10pt; }
+            QComboBox:hover, QPushButton:hover { background: rgb(54,54,63); }
+            QComboBox:focus, QPushButton:focus { border-color: rgb(30,185,100); }
+            QComboBox:disabled { color: rgb(100,100,108); }
+            QComboBox::drop-down { border: 0; width: 22px; }
+            QCheckBox::indicator { width: 14px; height: 14px; border: 2px solid rgb(120,120,130); border-radius: 5px; }
+            QCheckBox::indicator:checked { background: rgb(30,185,100); border-color: rgb(30,185,100); }
+            QComboBox QAbstractItemView { color: white; background: rgb(32,32,38); outline: 0;
+                selection-background-color: rgb(30,130,75); selection-color: white; }
+        """)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(22, 18, 22, 20)
+        box.setSpacing(10)
+
+        def text(words, name=""):
+            widget = QLabel(words)
+            widget.setObjectName(name)
+            widget.setWordWrap(name in ("dim", "heard"))
+            return widget
+        box.addWidget(text("Headset button", "head"))
+        self.on = QCheckBox("Use my headset button this way")
+        self.on.setToolTip("Unticked, the button goes straight to your music player, as if this app wasn't there")
+        self.on.toggled.connect(lambda on: self.save("headset_clicks", on))
+        box.addWidget(self.on)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        box.addLayout(grid)
+        self.boxes = {}
+
+        def row(words, key, choices):
+            combo = PickBox()
+            combo.setMaxVisibleItems(len(choices))
+            for value, name in choices:
+                combo.addItem(name, value)
+            combo.setMinimumWidth(250)
+            combo.setFocusPolicy(Qt.StrongFocus)
+            combo.currentIndexChanged.connect(lambda _index: self.save(key, combo.currentData()))
+            words = text(words)
+            grid.addWidget(words, len(self.boxes), 0)
+            grid.addWidget(combo, len(self.boxes), 1)
+            self.boxes[key] = (words, combo)
+        for count in range(1, 6):
+            row("1 press" if count == 1 else "%d presses" % count, "headset_press_%d" % count, HEADSET_ACTIONS)
+        row("Wait for more presses", "headset_wait_ms", HEADSET_WAITS)
+        row("Volume goes by", "headset_volume_step", HEADSET_STEPS)
+        box.addWidget(text("A shorter wait makes the button react sooner. If two presses get counted as one and one, "
+                           "make it longer. The play / pause key on a keyboard works the same way.", "dim"))
+        self.heard = text("", "heard")
+        box.addWidget(self.heard)
+        buttons = QHBoxLayout()
+        reset, close = QPushButton("Back to normal"), QPushButton("Close")
+        reset.setToolTip("Puts all of this back to how it was at first")
+        reset.clicked.connect(self.reset)
+        close.clicked.connect(self.close)
+        buttons.addWidget(reset)
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        box.addLayout(buttons)
+        self.loading = False
+        self.load()
+        self.setFixedWidth(470)
+        headset.clicks.connect(self.show_presses)
+
+    def load(self):
+        self.loading = True
+        wanted = {"headset_press_%d" % count: press_action(self.settings, count) for count in range(1, 6)}
+        wanted["headset_wait_ms"] = number(self.settings, "headset_wait_ms", HEADSET_WAITS, CLICK_GAP_MS)
+        wanted["headset_volume_step"] = number(self.settings, "headset_volume_step", HEADSET_STEPS, VOLUME_STEP)
+        for key, value in wanted.items():
+            self.boxes[key][1].setCurrentIndex(self.boxes[key][1].findData(value))
+        self.on.setChecked(flag(self.settings, "headset_clicks", True))
+        self.loading = False
+        self.use()
+
+    def save(self, key, value):
+        if not self.loading:
+            self.settings.setValue(key, value)
+            self.use()
+
+    def use(self):
+        self.headset.set_up(self.settings)
+        on = self.on.isChecked()
+        for words, combo in self.boxes.values():
+            words.setEnabled(on)
+            combo.setEnabled(on)
+        self.heard.setText("Try it: press your headset button now." if on else "Off: the button goes straight to your player.")
+
+    def reset(self):
+        for key in self.boxes:
+            self.settings.remove(key)
+        self.settings.setValue("headset_clicks", True)
+        self.load()
+
+    def show_presses(self, count):
+        self.heard.setText("Heard %s: %s" % ("1 press" if count == 1 else "%d presses" % count,
+                                             dict(HEADSET_ACTIONS)[press_action(self.settings, count)]))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+
+    def open(self):
+        self.load()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
 
 # ---- Windows' own volume / media popup -------------------------------------
@@ -2235,6 +2430,7 @@ class Flyout(QWidget):
         self.new_size = False  # another layout was chosen while maximised
         self.effects_available = effects.available()  # (before measuring the card)
         self.info = {}
+        self.open_headset = None  # opens the headset button window (set by main)
         self.last_key = None
         self.first_state = True
         self.backdrop = None
@@ -2688,6 +2884,7 @@ class Flyout(QWidget):
         sizes = COVER_SIZES if self.placed == "beside" else []
         self.pick_from(None, LAYOUTS, {}, self.layout_name, self.set_layout, event.globalPos(),
                        [(text, lambda s=share: self.pick_cover_size(s)) for share, text in sizes]
+                       + ([("Headset button...", self.open_headset)] if self.open_headset else [])
                        + ([(self.guard_text(), lambda: self.set_guard(not self.guard.on), self.guard.on)]
                           if self.effects.available() else []))
 
@@ -3325,17 +3522,36 @@ class Flyout(QWidget):
         self.keep_awake_tone.set_on(on)
 
     def on_headset_clicks(self, count):
-        """1 press: play/pause, 2: next, 3: previous, 4: volume up, 5: volume down."""
-        if count == 1:
-            self.media.command("toggle")
-        elif count == 2:
-            self.media.command("next")
-        elif count == 3:
-            self.media.command("last")
-        elif count == 4:
-            self.step_volume(VOLUME_STEP)
-        else:
-            self.step_volume(-VOLUME_STEP)
+        """Does what is picked for this many presses in the headset button window."""
+        action = press_action(self.settings, count)
+        step = number(self.settings, "headset_volume_step", HEADSET_STEPS, VOLUME_STEP)
+        if action in ("play", "next", "last"):
+            self.media.command({"play": "toggle"}.get(action, action))
+        elif action in ("restart", "forward", "back"):
+            if self.info.get("can_seek"):
+                at, length = self.info.get("position", 0), self.info.get("length", 0)
+                at = {"restart": 0, "forward": at + 10, "back": at - 10}[action]
+                if action == "forward" and at >= length:
+                    self.media.command("next")
+                else:
+                    self.media.command("seek", float(max(0, at)))
+        elif action in ("volume_up", "volume_down"):
+            self.step_volume(step if action == "volume_up" else -step)
+        elif action == "mute":
+            value = self.volume_ctl.get()
+            if value is not None:
+                self.volume_ctl.mute(not value[1])
+                self.sync_volume()
+        elif action in ("shuffle", "repeat"):
+            if self.info.get(action) is not None:  # (the player may not have it)
+                self.media.command(action, not self.info[action])
+        elif action == "card":
+            self.toggle_visible()
+        elif action == "awake":
+            self.awake.setChecked(not self.awake.isChecked())
+            self.on_keep_awake()
+        elif action == "guard" and self.effects.available():
+            self.set_guard(not self.guard.on)
 
 
 def _now():
@@ -3452,7 +3668,13 @@ def main():
     media.hd_covers = flag(settings, "hd_covers", True) and not DEMO
     match_limit = int(settings.value("match_limit", match_limit))
     headset = HeadsetButton(flag(settings, "headset_clicks", True))
+    headset.set_up(settings)
     headset.clicks.connect(flyout.on_headset_clicks)
+    headset_window = HeadsetWindow(settings, headset)
+    flyout.open_headset = headset_window.open
+    # The launcher can change these settings too, while the app is open.
+    headset_timer = QTimer(app, interval=2000, timeout=lambda: headset.set_up(settings))
+    headset_timer.start()
     windows_flyout = WindowsFlyout(flag(settings, "hide_windows_flyout", True))
     headset.other_key.connect(lambda: flyout.on_media_key() if windows_flyout.enabled else None)
     icon = tray_icon()
@@ -3487,13 +3709,8 @@ def main():
         menu = QMenu()
         show_action = QAction("Show / hide now playing", menu)
         show_action.triggered.connect(flyout.toggle_visible)
-        clicks_action = QAction("Headset button: 2 presses next, 3 previous, 4 / 5 volume", menu, checkable=True)
-        clicks_action.setChecked(headset.enabled)
-
-        def set_clicks(on):
-            headset.enabled = on
-            settings.setValue("headset_clicks", on)
-        clicks_action.toggled.connect(set_clicks)
+        clicks_action = QAction("Headset button...", menu)
+        clicks_action.triggered.connect(lambda: headset_window.open())
         covers_action = QAction("Sharp covers (looks up album art on Apple, Deezer, MusicBrainz and YouTube)", menu, checkable=True)
         covers_action.setChecked(media.hd_covers)
 
